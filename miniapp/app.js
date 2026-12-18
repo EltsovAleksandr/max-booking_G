@@ -53,11 +53,6 @@ async function init() {
     if (me.is_owner) {
       document.querySelectorAll(".owner-only").forEach(el => el.classList.remove("hidden"));
       document.getElementById("business-name").value = me.business_name || "";
-      if (me.subscription_until) {
-        const until = new Date(me.subscription_until + "Z");
-        document.getElementById("sub-info").textContent = (until > new Date()
-          ? "Подписка до " : "Подписка истекла ") + until.toLocaleString("ru-RU");
-      }
     }
 
     hide(document.getElementById("screen-loading"));

@@ -1,5 +1,4 @@
-import os
-from datetime import date, datetime, timedelta
+from datetime import datetime
 from typing import Optional, List
 
 from fastapi import FastAPI, HTTPException, Depends, Header
@@ -12,19 +11,12 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import select
 from pydantic import Field
-from datetime import timezone
 from .database import get_db
 from .auth import (VERIFY_INIT_DATA, parse_init_data, verify_init_data,
                    create_session_token, read_session_token)
 from .models import Owner, Service, Slot, Booking
 
-ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
-
-
-
 app = FastAPI(title="Booking MVP for MAX")
-def utc_now():
-    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 @app.get("/health")
@@ -115,7 +107,6 @@ def me(user=Depends(get_current_user), db: Session = Depends(get_db)):
             "is_owner": True,
             "owner_id": owner.id,
             "business_name": owner.business_name or owner.name,
-            "subscription_until": owner.subscription_until.isoformat() if owner.subscription_until else None,
         }
     return {"is_owner": False, "owner_id": None}
 
@@ -141,7 +132,7 @@ def free_slots(owner_id: int, date: str, service_id: Optional[int] = None, db: S
     except ValueError:
         raise HTTPException(400, "Дата в формате YYYY-MM-DD")
     owner = db.get(Owner, owner_id)
-    if not owner or owner.subscription_until <= utc_now():
+    if not owner:
         return []
     slots = db.query(Slot).filter(Slot.owner_id == owner_id, Slot.date == d,
                                   Slot.is_free).order_by(Slot.time)
@@ -157,8 +148,6 @@ def create_booking(body: BookingIn, user=Depends(get_current_user), db: Session 
     slot = db.get(Slot, body.slot_id)
     if not slot:
         raise HTTPException(404, "Слот не найден")
-    if db.get(Owner, slot.owner_id).subscription_until <= utc_now():
-        raise HTTPException(403, "Подписка истекла")
     svc = db.get(Service, body.service_id)
     if (not svc or not svc.active or svc.owner_id != slot.owner_id
             or slot.service_id not in (None, svc.id)):
@@ -276,24 +265,6 @@ def update_profile(body: ProfileIn, owner: Owner = Depends(get_current_owner), d
     owner.business_name = body.business_name[:160]
     db.commit()
     return {"ok": True}
-
-
-# ---------- админ (ручная активация подписки на этапе MVP) ----------
-
-@app.post("/api/admin/activate")
-def admin_activate(body: dict, x_admin_token: str = Header(default=""), db: Session = Depends(get_db)):
-    if not ADMIN_TOKEN or x_admin_token != ADMIN_TOKEN:
-        raise HTTPException(403, "Неверный админ-токен")
-    owner = db.get(Owner, body.get("owner_id"))
-    if not owner:
-        raise HTTPException(404, "Владелец не найден")
-    days = int(body.get("days", 30))
-    if not 1 <= days <= 3650:
-        raise HTTPException(422, "Некорректный срок")
-    base = max(owner.subscription_until, utc_now())
-    owner.subscription_until = base + timedelta(days=days)
-    db.commit()
-    return {"ok": True, "subscription_until": owner.subscription_until.isoformat()}
 
 
 app.mount("/", StaticFiles(directory=Path(__file__).resolve().parents[1] / "miniapp", html=True))

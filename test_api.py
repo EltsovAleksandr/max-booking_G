@@ -37,7 +37,11 @@ class BookingTest(unittest.TestCase):
                     self.assertEqual(client.get("/api/my/bookings", headers=user).json()[0]["service"], "Урок")
                     owner.subscription_until = datetime(2000, 1, 1)
                     db.commit()
-                    body["slot_id"] = free[1]["id"]
-                    self.assertEqual(book(), 403)
+                    remaining = client.get("/api/slots", params={"owner_id": owner.id, "date": day})
+                    self.assertEqual(remaining.status_code, 200, remaining.text)
+                    self.assertEqual([slot["id"] for slot in remaining.json()], [free[1]["id"]])
+                    body["slot_id"] = remaining.json()[0]["id"]
+                    self.assertEqual(book(), 200)
+                    self.assertEqual(book(), 409)
             finally:
                 engine.dispose()
