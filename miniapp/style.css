@@ -1,0 +1,12 @@
+body {
+  margin: 0;
+  background: #f2f6fb;
+  color: #172945;
+  font: 1rem/1.5 system-ui, sans-serif;
+}
+main {
+  max-width: 28rem;
+  margin: 10vh auto;
+  padding: 1.5rem;
+}
+h1 { letter-spacing: -0.04em; }
