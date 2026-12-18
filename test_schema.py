@@ -17,6 +17,14 @@ class SchemaTest(unittest.TestCase):
                       VALUES (1,'Урок',90000,60),(2,'Стрижка',50000,30)""")
         db.execute("INSERT INTO slots(owner_id,date,time) VALUES (1,'2027-01-01','10:00:00')")
 
+    def test_upgrade(self):
+        from backend.schema import initialize
+        db = self.run_sql("SELECT 1").connection
+        initialize(db)
+        initialize(db)
+        self.run_sql("UPDATE slots SET service_id=1")
+        self.assertEqual(self.run_sql("SELECT count(*) FROM owners").fetchone()[0], 2)
+
     def test_trial(self):
         days = self.run_sql("SELECT julianday(subscription_until)-julianday('now') FROM owners")
         self.assertAlmostEqual(days.fetchone()[0], 14, places=3)

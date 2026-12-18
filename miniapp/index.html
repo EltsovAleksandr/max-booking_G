@@ -1,16 +1,96 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="ru">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Запись онлайн</title>
-  <link rel="stylesheet" href="style.css">
-  <script defer src="app.js"></script>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Запись</title>
+<link rel="stylesheet" href="style.css">
 </head>
-<body>
-  <main>
-    <h1>Запись онлайн</h1>
-    <p id="status" role="status">Загрузка…</p>
-  </main>
+<body><p id="sub-info"></p>
+
+<div id="screen-loading" class="screen">Загрузка…</div>
+<div id="screen-error" class="screen hidden">
+  <h2>Не удалось подключиться</h2>
+  <p id="error-text"></p>
+  <button class="btn" onclick="location.reload()">Обновить</button>
+</div>
+
+<div id="app" class="hidden">
+  <header>
+    <h1 id="app-title">Запись</h1>
+    <nav class="tabs">
+      <button class="tab" data-tab="client">Запись</button>
+      <button class="tab" data-tab="my">Мои записи</button>
+      <button class="tab owner-only hidden" data-tab="owner">Кабинет</button>
+    </nav>
+  </header>
+
+  <!-- ===== Клиент: выбор бизнеса, услуги, слоты, запись ===== -->
+  <section id="tab-client" class="tab-page">
+    <div id="client-step-1">
+      <h2>Выберите бизнес</h2>
+      <div id="owners-list" class="list"></div>
+    </div>
+    <div id="client-step-2" class="hidden">
+      <a class="back" href="#" onclick="event.preventDefault(); backToOwners()">← К списку бизнесов</a>
+      <h2 id="owner-title"></h2>
+      <h3>Услуги</h3>
+      <div id="services-list" class="list"></div>
+      <h3>Дата записи</h3>
+      <input type="date" id="slot-date">
+      <div id="slots-list" class="list"></div>
+    </div>
+    <div id="client-step-3" class="hidden">
+      <a class="back" href="#" onclick="event.preventDefault(); backToSlots()">← К списку времени</a>
+      <h2 id="booking-slot"></h2>
+      <label>Ваше имя
+        <input type="text" id="client-name" maxlength="120" placeholder="Имя">
+      </label>
+      <label>Телефон
+        <input type="tel" id="client-phone" maxlength="20" placeholder="+7 ...">
+      </label>
+      <button class="btn primary" id="book-btn">Записаться</button>
+    </div>
+  </section>
+
+  <!-- ===== Мои записи (клиент) ===== -->
+  <section id="tab-my" class="tab-page hidden">
+    <div id="my-bookings" class="list"></div>
+  </section>
+
+  <!-- ===== Кабинет владельца ===== -->
+  <section id="tab-owner" class="tab-page hidden">
+    <h2>Название бизнеса</h2>
+    <label>
+      <input type="text" id="business-name" maxlength="160" placeholder="Например: Барбершоп Волна">
+    </label>
+    <button class="btn" id="save-name-btn">Сохранить название</button>
+
+    <h2>Услуги</h2>
+    <div id="owner-services" class="list"></div>
+    <h3>Добавить услугу</h3>
+    <label>Название <input type="text" id="svc-title" maxlength="120"></label>
+    <div class="row">
+      <label>Цена, ₽ <input type="number" id="svc-price" min="0" value="0"></label>
+      <label>Минут <input type="number" id="svc-duration" min="5" step="5" value="60"></label>
+    </div>
+    <button class="btn primary" id="add-service-btn">Добавить услугу</button>
+
+    <h2>Слоты</h2>
+    <label>Дата <input type="date" id="slot-date-owner"></label>
+    <label>Время через запятую
+      <input type="text" id="slot-times" placeholder="10:00, 11:00, 12:00">
+    </label>
+    <label>Услуга <select id="slot-service"></select></label>
+    <button class="btn primary" id="add-slots-btn">Открыть слоты</button>
+
+    <h2>Записи</h2>
+    <label>Дата <input type="date" id="bookings-date"></label>
+    <div id="owner-bookings" class="list"></div>
+  </section>
+</div>
+
+<script src="https://st.max.ru/js/max-web-app.js"></script>
+<script src="app.js"></script>
 </body>
 </html>
