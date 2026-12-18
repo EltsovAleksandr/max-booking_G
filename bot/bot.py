@@ -100,7 +100,7 @@ def handle_become_owner(bot, chat_id, user_id, db):
         "2. Добавьте услуги.\n"
         "3. Откройте слоты на нужную дату.\n"
         "4. Отправьте клиентам ссылку бота или QR-код из кабинета MAX для партнёров.\n\n"
-        "Первые 14 дней бесплатно.")
+        "Запись для ваших клиентов бесплатна в рамках пилота.")
 
 
 def handle_book(bot, chat_id, user_id):
@@ -129,15 +129,15 @@ def process_update(bot, update, db):
     if chat_id is None or user_id is None:
         return
     t = (text or "").strip()
-    low = t.lower()
+    low = " ".join(t.lower().split())
     if t.startswith("/start") or t == "старт":
         handle_start(bot, chat_id, user_id, db)
     elif low in ("я владелец", "владелец", "/owner"):
         handle_become_owner(bot, chat_id, user_id, db)
+    elif "мои записи" in low or low == "записи":
+        handle_my_bookings(bot, chat_id, user_id, db)
     elif "запис" in low:
         handle_book(bot, chat_id, user_id)
-    elif "мои записи" in low or "мои записи" in low.replace("  ", " "):
-        handle_my_bookings(bot, chat_id, user_id, db)
     elif low in ("помощь", "/help", "help"):
         bot.send_text(chat_id, "Команды: /start, «Записаться», «Мои записи», «Я владелец».")
 
