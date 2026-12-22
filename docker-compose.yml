@@ -1,0 +1,35 @@
+# Локальная PostgreSQL-среда MAX Booking (этап 2.1).
+# Запуск: docker compose up -d    Остановка: docker compose down
+# Данные хранятся в именованном volume max-booking-pgdata.
+# Пароли и порт берутся из .env (см. .env.example). Реальные значения не пушить.
+name: max-booking-db
+
+services:
+  db:
+    image: postgres:17.12
+    container_name: max-booking-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?задайте POSTGRES_USER в .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?задайте POSTGRES_PASSWORD в .env}
+      POSTGRES_DB: booking_dev
+      PG_MIGRATOR_PASSWORD: ${PG_MIGRATOR_PASSWORD:?задайте PG_MIGRATOR_PASSWORD в .env}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-54329}:5432"
+    volumes:
+      - pgdata_dev:/var/lib/postgresql/data
+      - ./docker/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # Реальный SQL-запрос через TCP к booking_test. TCP недоступен во время
+      # фазы инициализации (docker-entrypoint использует временный сервер без
+      # listen_addresses), а booking_test создаёт init-скрипт: healthy
+      # подтверждает и завершение инициализации, и готовность баз.
+      test: ["CMD-SHELL", "PGPASSWORD=\"$$POSTGRES_PASSWORD\" psql -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d booking_test -v ON_ERROR_STOP=1 -c 'SELECT 1;'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+volumes:
+  pgdata_dev:
+    name: max-booking-pgdata
