@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#153832"><link rel="manifest" href="./app.webmanifest">
+<link rel="icon" href="icon.svg"><link rel="stylesheet" href="style.css">
+<title>Расписание · MAX Booking</title></head>
+<body>
+<header><img alt="" src="icon.svg" width="36" height="36"><b>MAX Booking</b><span id="org"></span>
+<span class="grow"></span><small>Демо</small><button id="theme">Тема</button><button hidden id="exit">Выйти</button></header>
+<form id="login"><img alt="" src="icon.svg" width="54"><h1>Рабочее место</h1>
+<p>Введите код из терминала, где запущена демоверсия. Данные в расписании вымышлены.</p>
+<label>Код входа<input id="code" type="password" required autocomplete="off"></label>
+<button class="primary">Открыть расписание</button><p role="alert" id="error"></p></form>
+<main hidden id="workspace">
+<div class="line"><h1>Расписание</h1><span class="grow"></span>
+<input id="search" type="search" placeholder="Клиент или услуга" aria-label="Поиск по расписанию">
+<button id="print">Печать</button><button class="primary" id="add">+ Открыть окно</button></div>
+<div class="line"><button id="today">Сегодня</button>
+<button id="prev" aria-label="Назад">‹</button><button id="next" aria-label="Вперёд">›</button>
+<input type="date" id="focusDay" aria-label="Дата"><span class="grow"></span>
+<div id="modes"><button data-mode="day">День</button><button data-mode="week">Неделя</button><button data-mode="month">Месяц</button></div></div>
+<div class="line"><strong id="period"></strong><span class="grow"></span><span id="count"></span></div>
+<div class="scroll"><section id="calendar"></section></div>
+<footer><span id="status" role="status"></span> · Время организации · Данные обновляются каждые 10 секунд</footer>
+</main>
+<dialog id="slot"><form id="create"><h2>Открыть время для записи</h2>
+<label>Дата<input required type="date" id="when"></label>
+<label>Начало<input required type="time" step="900" id="at" value="10:00"></label>
+<p id="message" role="alert"></p><div class="line"><button type="button" id="close">Отмена</button>
+<button class="primary">Сохранить</button></div></form></dialog>
+<script src="app.js"></script></body></html>

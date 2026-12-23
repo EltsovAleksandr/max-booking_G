@@ -1,3 +1,4 @@
+import os
 from datetime import datetime
 from typing import Optional, List
 
@@ -265,6 +266,16 @@ def update_profile(body: ProfileIn, owner: Owner = Depends(get_current_owner), d
     owner.business_name = body.business_name[:160]
     db.commit()
     return {"ok": True}
+
+
+if os.getenv("BOOKING_DESKTOP_PREVIEW") == "1":
+    from .desktop import mount_desktop
+
+    def add_desktop_slot(day, at, owner, db):
+        return create_slots(SlotsIn(date=day, times=[at]), owner, db)
+
+    mount_desktop(app, int(os.environ["BOOKING_DESKTOP_OWNER_ID"]),
+                  os.environ["BOOKING_DESKTOP_CODE"], add_desktop_slot)
 
 
 app.mount("/", StaticFiles(directory=Path(__file__).resolve().parents[1] / "miniapp", html=True))
