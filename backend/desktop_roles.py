@@ -1,5 +1,6 @@
 """One organization's disposable desktop permissions. No platform grants."""
 from threading import RLock
+from unicodedata import category, normalize
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -11,6 +12,7 @@ class Change(BaseModel):
 
 
 class Role(Change):
+    model_config = ConfigDict(revalidate_instances="always")
     name: str = Field(min_length=1, max_length=48)
     schedule: bool
     names: bool
@@ -21,7 +23,10 @@ class Role(Change):
 
     @model_validator(mode="after")
     def consistent(self):
-        self.name = " ".join(self.name.split())
+        visible = "".join(c for c in self.name if category(c) != "Cf")
+        self.name = normalize("NFC", " ".join(visible.split()))
+        if any(category(c) in {"Cc", "Cs"} for c in self.name):
+            raise ValueError("Invalid character in role name")
         if not self.name or (not self.schedule and (self.names or self.slots)):
             raise ValueError("Check role name and schedule access")
         return self
@@ -51,6 +56,10 @@ class Team:
 
     def save(self, role, key=None):
         with self.lock:
+            if key is not None and type(key) is not int:
+                raise HTTPException(422)
+            # Validate an independent copy even if the caller changed the input.
+            role = Role.model_validate(role)
             self.check_version(role)
             if key is not None and key not in self.roles:
                 raise HTTPException(404)
@@ -71,6 +80,8 @@ class Team:
 
     def assign(self, member, change):
         with self.lock:
+            if type(member) is not int:
+                raise HTTPException(422)
             self.check_version(change)
             if member not in self.members:
                 raise HTTPException(404)
@@ -79,12 +90,19 @@ class Team:
             if change.discount is not None and (change.role is None or
                                                 change.discount > self.roles[change.role].discount):
                 raise HTTPException(422, "Личный лимит выше лимита должности")
-            self.assignments[member] = change.role, change.discount
+            cap = change.discount
+            if change.role is not None and "discount" not in change.model_fields_set:
+                previous = self.assignments[member][1]
+                if previous is not None:
+                    cap = min(previous, self.roles[change.role].discount)
+            self.assignments[member] = change.role, cap
             self.revision += 1
             return self.snapshot()
 
     def permissions(self, member):
         with self.lock:
+            if type(member) is not int:
+                raise HTTPException(403)
             if member == 0:
                 return dict(owner=True, name="Владелец", schedule=True, names=True,
                             slots=True, corrections=True, refunds=True, discount=100)

@@ -42,11 +42,11 @@
         limit.disabled=!role;
         limit.max=String(role?.discount??0);
         limit.placeholder='Скидка до '+limit.max+'% по должности';
-        limit.value='';
+        limit.value=!role || m.discount===null ? '' : Math.min(m.discount,role.discount);
       }
       pick.onchange=updateLimit;
       updateLimit();
-      if(m.discount!==null) limit.value=Math.min(m.discount,Number(limit.max));
+      limit.title='Очистите поле, чтобы использовать максимум должности';
       const code=node('button','Код входа');
       code.type='button';
       code.disabled=!m.role;

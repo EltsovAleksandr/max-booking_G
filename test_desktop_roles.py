@@ -56,3 +56,45 @@ class TeamTests(unittest.TestCase):
         for key in ('schedule', 'names', 'slots', 'corrections'):
             self.assertFalse(self.team.permissions(1)[key])
         self.assertTrue(self.team.permissions(1)['refunds'])
+
+    def test_saved_role_is_independent_and_revalidated(self):
+        role = self.role()
+        before = self.team.save(role)
+        role.discount = 500
+        self.assertEqual(self.team.snapshot(), before)
+        role.revision = self.team.revision
+        with self.assertRaises(ValidationError):
+            self.team.save(role, 3)
+        self.assertEqual(self.team.snapshot(), before)
+
+    def test_normalized_names(self):
+        for name in ('\u200b', '\ufeff', '\u2060', 'a\x00'):
+            with self.assertRaises(ValidationError):
+                self.role(name=name)
+        self.team.save(self.role(name='Старший'))
+        for name in ('Старшии\u0306', 'Админ\u200bистратор', 'Владе\u2060лец'):
+            with self.assertRaises(HTTPException) as error:
+                self.team.save(self.role(name=name))
+            self.assertEqual(error.exception.status_code, 409)
+
+    def test_numeric_aliases_denied(self):
+        t = self.team
+        before = t.snapshot()
+        for value in (False, True, 0.0, 1.0, '0'):
+            with self.assertRaises(HTTPException):
+                t.permissions(value)
+            with self.assertRaises(HTTPException):
+                t.save(self.role(), value)
+            with self.assertRaises(HTTPException):
+                t.assign(value, Assignment(role=None, revision=t.revision))
+        self.assertEqual(t.snapshot(), before)
+
+    def test_switch_preserves_cap_until_explicit_reset(self):
+        t = self.team
+        t.save(self.role())
+        t.assign(1, Assignment(role=3, discount=15, revision=t.revision))
+        for key in (1, 3):
+            t.assign(1, Assignment(role=key, revision=t.revision))
+            self.assertEqual(t.permissions(1)['discount'], 10)
+        t.assign(1, Assignment(role=3, discount=None, revision=t.revision))
+        self.assertEqual(t.permissions(1)['discount'], 30)
