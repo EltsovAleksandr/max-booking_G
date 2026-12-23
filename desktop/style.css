@@ -43,3 +43,11 @@ footer{padding:16px 0;font-size:13px}
 @media(max-width:850px){#org{display:none}header{gap:6px}header b{font-size:15px}header button{padding:6px}#search{width:100%}#modes{width:100%}#modes button{flex:1}.line{gap:6px}.day .event{display:block}small{display:none}}
 @media print{header,#modes,.line button,.line input,footer{display:none}.scroll{overflow:visible}section{grid-template-columns:repeat(7,minmax(0,1fr));font-size:10px}article,.event{padding:3px}.event span{font-size:10px}article button{padding:0}body{--paper:white;--ink:black;--muted:black;--bg:white}}
 article.adjacent{opacity:.55}
+#devicesDialog{width:min(540px,94vw);max-height:90vh;overflow:auto}
+#devicesDialog h2{margin:0}
+.device{padding:12px 0;border-top:1px solid var(--line);margin:0}
+.device div{flex:1;min-width:140px;overflow-wrap:anywhere}
+.device span,#profileId{display:block;color:var(--muted);font-size:13px}
+#pairCode{font:16px monospace}
+#deviceMessage{color:var(--muted)}
+@media(max-width:500px){header{flex-wrap:wrap}header b{font-size:13px}header button{font-size:13px}#devicesDialog{padding:16px}}

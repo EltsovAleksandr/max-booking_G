@@ -58,6 +58,24 @@ def probe():
         data = c.get(url)
         test.assertEqual(data.headers['cache-control'], 'no-store')
         test.assertEqual([x['time'] for x in data.json()['rows']], ['10:15'])
+        with TestClient(app, base_url='http://localhost') as second:
+            second.headers['X-Booking-Desktop'] = '1'
+            test.assertEqual(second.get(api+'sessions').status_code, 401)
+            code = c.post(api+'sessions/invite').json()['code']
+            body = {'code': code, 'label': 'Другой браузер'}
+            test.assertEqual(second.post(api+'login', json=body).status_code, 200)
+            test.assertEqual(second.post(api+'login', json=body).status_code, 401)
+            test.assertEqual(second.get(url).json(), data.json())
+            devices = c.get(api+'sessions')
+            test.assertNotIn(second.cookies['booking_desktop'], devices.text)
+            test.assertNotIn(code, devices.text)
+            test.assertEqual(second.get(api+'sessions').json()['profile'], devices.json()['profile'])
+            target = next(x for x in devices.json()['sessions'] if not x['current'])
+            test.assertEqual(target['label'], body['label'])
+            test.assertEqual(c.post(api+'sessions/revoke', params={'target':target['id']}).status_code, 200)
+            test.assertEqual(second.get(url).status_code, 401)
+            test.assertEqual(second.post(slot).status_code, 401)
+            test.assertEqual(c.get(url).status_code, 200)
         token = c.cookies['booking_desktop']
         c.post(api+'logout')
         test.assertEqual(c.get(url, headers={'Cookie':'booking_desktop='+token}).status_code, 401)

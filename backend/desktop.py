@@ -1,28 +1,26 @@
 """Opt-in local desktop preview. No browser-supplied profile IDs."""
 from datetime import date
 from pathlib import Path
-import secrets
-from threading import Lock
-from time import monotonic
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from .database import get_db
+from .desktop_sessions import PreviewSessions
 from .models import Booking, Owner, Service, Slot
 
 
 class Login(BaseModel):
-    code: str
+    code: str = Field(max_length=128)
+    label: str = Field(default="Браузер", max_length=48)
 
 
 def mount_desktop(app, owner_id, code, add_slot):
     if not code.isascii() or len(code) < 32 or owner_id <= 0:
         raise ValueError("Desktop preview needs an owner and a random access code")
-    sessions = {}
-    lock = Lock()
+    sessions = PreviewSessions(owner_id, code)
     cookie = "booking_desktop"
 
     def local(request: Request, response: Response):
@@ -38,29 +36,43 @@ def mount_desktop(app, owner_id, code, add_slot):
 
     @api.post("/login")
     def login(body: Login, response: Response, request: Request):
-        if not secrets.compare_digest(body.code.encode(), code.encode()):
+        token = sessions.login(body.code, body.label.strip() or "Браузер",
+                               request.cookies.get(cookie, ""))
+        if token is None:
             raise HTTPException(401)
-        token = secrets.token_urlsafe(32)
-        now = monotonic()
-        with lock:
-            for key, expiry in list(sessions.items()):
-                if expiry <= now or key == request.cookies.get(cookie):
-                    del sessions[key]
-            sessions[token] = now + 3600
-        response.set_cookie(cookie, token, max_age=3600, httponly=True,
+        response.set_cookie(cookie, token, max_age=sessions.lifetime, httponly=True,
                             samesite="strict", path="/desktop/api")
 
     @api.post("/logout")
     def logout(request: Request, response: Response):
-        with lock:
-            sessions.pop(request.cookies.get(cookie), None)
+        sessions.logout(request.cookies.get(cookie, ""))
         response.delete_cookie(cookie, path="/desktop/api")
 
+    def access(request, action="check", target=None):
+        try:
+            return sessions.access(request.cookies.get(cookie, ""), action, target)
+        except PermissionError:
+            raise HTTPException(401) from None
+
+    @api.get("/sessions")
+    def list_sessions(request: Request):
+        return access(request, "list")
+
+    @api.post("/sessions/invite")
+    def invite(request: Request):
+        return access(request, "invite")
+
+    @api.post("/sessions/cancel")
+    def cancel(request: Request):
+        return access(request, "cancel")
+
+    @api.post("/sessions/revoke")
+    def revoke(request: Request, target: str | None = None):
+        return access(request, "revoke", target)
+
     def current(request: Request, db: Session = Depends(get_db)):
-        with lock:
-            if sessions.get(request.cookies.get(cookie), 0) <= monotonic():
-                raise HTTPException(401)
-        owner = db.get(Owner, owner_id)
+        profile = access(request)
+        owner = db.get(Owner, profile.owner_id)
         if not owner:
             raise HTTPException(403)
         return owner

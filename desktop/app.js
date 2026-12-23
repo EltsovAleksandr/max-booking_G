@@ -38,7 +38,11 @@ function reset() {
   el('calendar').replaceChildren();
   el('org').textContent = el('count').textContent = el('search').value = '';
   el('slot').close();
-  el('workspace').hidden = el('exit').hidden = true;
+  el('devicesDialog').close();
+  clearInvitation();
+  el('sessionList').replaceChildren();
+  el('profileId').textContent = '';
+  el('devices').hidden = el('workspace').hidden = el('exit').hidden = true;
   el('login').hidden = false;
 }
 function node(tag,text,cls='') {
@@ -89,7 +93,7 @@ async function refresh() {
     if (seq!==id) return;
     const updated = !active || JSON.stringify(rows)!==JSON.stringify(data.rows);
     active = true;
-    el('exit').hidden = el('workspace').hidden = false;
+    el('devices').hidden = el('exit').hidden = el('workspace').hidden = false;
     el('login').hidden = true;
     el('org').textContent = data.name;
     rows = data.rows;
@@ -116,10 +120,10 @@ el('login').onsubmit=async e=>{
   e.preventDefault();
   el('error').textContent='';
   try {
-    await request('login',{code:el('code').value.trim()});
+    await request('login',{code:el('code').value.trim(), label:el('deviceName').value.trim() || 'Браузер'});
     el('code').value='';
     await refresh();
-  } catch {el('error').textContent='Проверьте код и подключение к серверу'}
+  } catch {el('error').textContent='Код неверный, использован или истёк. Проверьте подключение и запросите новый код.'}
 };
 el('exit').onclick=async ()=>{
   reset();
@@ -158,7 +162,7 @@ el('create').onsubmit=async e=>{
   }
 };
 document.addEventListener('keydown',e=>{
-  if(active && !el('slot').open && e.target.tagName!=='INPUT' && e.key==='/'){
+  if(active && !el('slot').open && !el('devicesDialog').open && e.target.tagName!=='INPUT' && e.key==='/'){
     e.preventDefault();el('search').focus();
   }
 });
@@ -166,3 +170,75 @@ setInterval(()=>{if(active && !document.hidden) refresh()},10000);
 document.addEventListener('visibilitychange',()=>{if(active && !document.hidden) refresh()});
 if('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(()=>{});
 refresh();
+
+let invitationTimer, deviceSeq = 0;
+function clearInvitation() {
+  clearInterval(invitationTimer);
+  el('pairCode').value = '';
+  el('pairing').hidden = true;
+}
+function showInvitation(data) {
+  clearInvitation();
+  const end = Date.now() + data.seconds * 1000;
+  el('pairCode').value = data.code;
+  el('pairing').hidden = false;
+  function tick() {
+    const left = Math.ceil((end-Date.now())/1000);
+    if (left<=0) clearInvitation();
+    else el('seconds').textContent = 'Осталось '+left+' с';
+  }
+  invitationTimer = setInterval(tick,1000);
+  tick();
+}
+function devicesList(data) {
+  el('profileId').textContent = 'Демопрофиль · '+data.profile;
+  el('sessionList').replaceChildren();
+  el('others').disabled = data.sessions.length < 2;
+  for (const item of data.sessions) {
+    const line = node('div','','line device');
+    const info = node('div','');
+    info.append(node('b',item.label+(item.current?' · Здесь':'')),
+      node('span','Вход '+new Date(item.created).toLocaleString('ru-RU')),
+      node('span','Последний запрос '+new Date(item.seen).toLocaleTimeString('ru-RU')));
+    line.append(info);
+    if (!item.current) {
+      const btn = node('button','Завершить');
+      btn.onclick = ()=>deviceAction('/revoke?target='+encodeURIComponent(item.id));
+      line.append(btn);
+    }
+    el('sessionList').append(line);
+  }
+  if (!data.sessions.some(s=>s.current && s.pending)) clearInvitation();
+}
+async function deviceAction(action='') {
+  const id = ++deviceSeq;
+  try {
+    const result = await request('sessions'+action, action ? {} : undefined);
+    if (!active || id!==deviceSeq || !el('devicesDialog').open) return;
+    el('deviceMessage').textContent='';
+    if (action==='/invite') showInvitation(result);
+    else devicesList(result);
+  } catch(e) {
+    if (e.message==='401' || e.message==='403') reset();
+    else el('deviceMessage').textContent='Не удалось обновить список. Проверьте соединение.';
+  }
+}
+el('devices').onclick=()=>{
+  el('sessionList').replaceChildren();
+  el('others').disabled=true;
+  el('devicesDialog').showModal();
+  deviceAction();
+};
+el('invite').onclick=()=>deviceAction('/invite');
+el('cancelCode').onclick=()=>deviceAction('/cancel');
+el('pairCode').onclick=e=>e.target.select();
+el('others').onclick=()=>deviceAction('/revoke');
+el('done').onclick=()=>el('devicesDialog').close();
+el('devicesDialog').onclose=()=>{
+  deviceSeq++;
+  if (el('pairCode').value) request('sessions/cancel',{}).catch(()=>{});
+  clearInvitation();
+};
+setInterval(()=>{
+  if (active && el('devicesDialog').open && !document.hidden) deviceAction();
+},4000);

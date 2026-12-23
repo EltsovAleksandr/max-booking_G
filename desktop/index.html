@@ -6,9 +6,10 @@
 <title>Расписание · MAX Booking</title></head>
 <body>
 <header><img alt="" src="icon.svg" width="36" height="36"><b>MAX Booking</b><span id="org"></span>
-<span class="grow"></span><small>Демо</small><button id="theme">Тема</button><button hidden id="exit">Выйти</button></header>
+<span class="grow"></span><small>Демо</small><button id="theme">Тема</button><button hidden id="devices">Устройства</button><button hidden id="exit">Выйти</button></header>
 <form id="login"><img alt="" src="icon.svg" width="54"><h1>Рабочее место</h1>
-<p>Введите код из терминала, где запущена демоверсия. Данные в расписании вымышлены.</p>
+<p>Введите код из терминала или одноразовый код из раздела «Устройства». Данные вымышлены.</p>
+<label>Название устройства<input id="deviceName" maxlength="48" placeholder="Например, рабочий Mac" autocomplete="off"></label>
 <label>Код входа<input id="code" type="password" required autocomplete="off"></label>
 <button class="primary">Открыть расписание</button><p role="alert" id="error"></p></form>
 <main hidden id="workspace">
@@ -28,4 +29,17 @@
 <label>Начало<input required type="time" step="900" id="at" value="10:00"></label>
 <p id="message" role="alert"></p><div class="line"><button type="button" id="close">Отмена</button>
 <button class="primary">Сохранить</button></div></form></dialog>
+<dialog id="devicesDialog" aria-labelledby="devicesTitle">
+<div class="line"><h2 id="devicesTitle">Устройства</h2><span class="grow"></span>
+<button id="done">Закрыть</button></div>
+<p id="profileId"></p>
+<div id="sessionList"></div>
+<p>Для входа в другом браузере на этом компьютере создайте одноразовый код. Он даёт доступ к расписанию владельца.</p>
+<button class="primary" id="invite">Создать код</button>
+<div id="pairing" hidden>
+<input id="pairCode" readonly aria-label="Одноразовый код">
+<div class="line"><span id="seconds"></span><button id="cancelCode">Отозвать код</button></div></div>
+<p role="alert" id="deviceMessage"></p>
+<button id="others">Выйти на остальных устройствах</button>
+</dialog>
 <script src="app.js"></script></body></html>
