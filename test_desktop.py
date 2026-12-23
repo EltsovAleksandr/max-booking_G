@@ -76,6 +76,44 @@ def probe():
             test.assertEqual(second.get(url).status_code, 401)
             test.assertEqual(second.post(slot).status_code, 401)
             test.assertEqual(c.get(url).status_code, 200)
+        from backend.models import Booking, Service
+        with SessionLocal() as db:
+            db.add(Service(id=1, owner_id=1, name='Массаж', price_kopecks=100, duration_minutes=30))
+            db.flush()
+            db.add(Booking(slot_id=db.query(Slot).filter_by(owner_id=1).one().id,
+                           owner_id=1, service_id=1, client_name='Клиент', client_phone='demo',
+                           client_max_user_id=15))
+            db.commit()
+        team = api+'team'
+        member = team+'/members/2'
+        with TestClient(app, base_url='http://localhost') as employee:
+            employee.headers['X-Booking-Desktop'] = '1'
+            body = c.post(member+'/code').json()
+            test.assertEqual(employee.post(api+'login', json=body).status_code, 200)
+            test.assertEqual(employee.post(api+'login', json=body).status_code, 401)
+            test.assertEqual(employee.get(team).status_code, 403)
+            test.assertEqual(employee.post(member+'/code').status_code, 403)
+            row = employee.get(url).json()['rows'][0]
+            test.assertEqual((row['client'], row['service'], row['duration']), ('Занято', None, None))
+            test.assertEqual(employee.post(slot).status_code, 403)
+            state = c.get(team).json()
+            role = state['roles'][1]
+            edit = team+'/roles?key='+str(role.pop('id'))
+            role.update(names=True, slots=True, revision=state['revision'])
+            test.assertEqual(employee.post(edit, json=role).status_code, 403)
+            updated = c.post(edit, json=role).json()
+            test.assertEqual(employee.get(url).json()['rows'][0]['client'], 'Клиент')
+            test.assertEqual(employee.post(slot.replace('10:15','12:00')).json()['created'], 1)
+            invite = employee.post(api+'sessions/invite').json()['code']
+            pending = c.post(member+'/code').json()
+            off = c.post(member, json=dict(revision=updated['revision'], role=None))
+            test.assertEqual(off.status_code, 200)
+            test.assertEqual(c.post(member+'/code').status_code, 403)
+            test.assertEqual(employee.get(url).status_code, 401)
+            test.assertEqual(c.post(member, json=dict(revision=off.json()['revision'], role=2)).status_code, 200)
+            for stale in (pending, {'code':invite}):
+                test.assertEqual(employee.post(api+'login', json=stale).status_code, 401)
+            test.assertEqual(employee.get(url).status_code, 401)
         token = c.cookies['booking_desktop']
         c.post(api+'logout')
         test.assertEqual(c.get(url, headers={'Cookie':'booking_desktop='+token}).status_code, 401)

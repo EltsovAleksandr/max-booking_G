@@ -6,7 +6,7 @@
 <title>Расписание · MAX Booking</title></head>
 <body>
 <header><img alt="" src="icon.svg" width="36" height="36"><b>MAX Booking</b><span id="org"></span>
-<span class="grow"></span><small>Демо</small><button id="theme">Тема</button><button hidden id="devices">Устройства</button><button hidden id="exit">Выйти</button></header>
+<span class="grow"></span><small>Демо</small><button id="theme">Тема</button><button hidden id="team">Команда</button><button hidden id="devices">Устройства</button><button hidden id="exit">Выйти</button></header>
 <form id="login"><img alt="" src="icon.svg" width="54"><h1>Рабочее место</h1>
 <p>Введите код из терминала или одноразовый код из раздела «Устройства». Данные вымышлены.</p>
 <label>Название устройства<input id="deviceName" maxlength="48" placeholder="Например, рабочий Mac" autocomplete="off"></label>
@@ -34,7 +34,7 @@
 <button id="done">Закрыть</button></div>
 <p id="profileId"></p>
 <div id="sessionList"></div>
-<p>Для входа в другом браузере на этом компьютере создайте одноразовый код. Он даёт доступ к расписанию владельца.</p>
+<p>Для входа в другом браузере на этом компьютере создайте одноразовый код. Он открывает ваш профиль с текущими правами.</p>
 <button class="primary" id="invite">Создать код</button>
 <div id="pairing" hidden>
 <input id="pairCode" readonly aria-label="Одноразовый код">
@@ -42,4 +42,26 @@
 <p role="alert" id="deviceMessage"></p>
 <button id="others">Выйти на остальных устройствах</button>
 </dialog>
-<script src="app.js"></script></body></html>
+<dialog id="teamDialog" aria-labelledby="teamTitle">
+<div class="line"><h2 id="teamTitle">Команда и права</h2><span class="grow"></span><button id="teamClose">Закрыть</button></div>
+<div class="teamGrid">
+<form id="roleForm">
+<label>Должность<select id="rolePick"></select></label>
+<label>Название<input id="roleName" maxlength="48" required></label>
+<label><input id="schedule" type="checkbox"> Видеть расписание</label>
+<label><input id="names" type="checkbox"> Видеть клиентов и услуги</label>
+<label><input id="slots" type="checkbox"> Открывать время для записи</label>
+<h3>Настройки для CRM</h3>
+<label><input id="corrections" type="checkbox"> Исправлять платежи</label>
+<label><input id="refunds" type="checkbox"> Оформлять возвраты</label>
+<label>Максимальная скидка, %<input id="discount" type="number" min="0" max="100" required></label>
+<button class="primary">Сохранить должность</button>
+</form>
+<div><h3>Сотрудники</h3><div id="members"></div>
+<p>Код для входа сотрудника действует один раз до двух минут. Откройте демо в приватном окне.</p>
+<input hidden id="employeeCode" readonly aria-label="Код сотрудника">
+<p>Финансовые права сохраняются как настройки. Платёжные операции пока не подключены.</p></div>
+</div>
+<p id="teamStatus" role="status"></p>
+</dialog>
+<script src="app.js"></script><script src="team.js"></script></body></html>

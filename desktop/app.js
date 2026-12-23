@@ -39,6 +39,8 @@ function reset() {
   el('org').textContent = el('count').textContent = el('search').value = '';
   el('slot').close();
   el('devicesDialog').close();
+  el('teamDialog').close();
+  el('team').hidden = true;
   clearInvitation();
   el('sessionList').replaceChildren();
   el('profileId').textContent = '';
@@ -95,7 +97,22 @@ async function refresh() {
     active = true;
     el('devices').hidden = el('exit').hidden = el('workspace').hidden = false;
     el('login').hidden = true;
-    el('org').textContent = data.name;
+    el('org').textContent = data.name+' · '+data.rights.name;
+    el('team').hidden = !data.rights.owner;
+    if (!data.rights.owner) el('teamDialog').close();
+    el('add').hidden = !data.rights.slots;
+    if (!data.rights.slots) el('slot').close();
+    for(const key of ['search','print','modes','today','prev','next','focusDay']) {
+      el(key).hidden = !data.rights.schedule;
+    }
+    el('calendar').parentElement.hidden = !data.rights.schedule;
+    if (!data.rights.schedule) {
+      rows = [];
+      el('calendar').replaceChildren();
+      el('period').textContent = 'Нет доступа к расписанию';
+      el('count').textContent = '';
+      return;
+    }
     rows = data.rows;
     if (updated || !el('calendar').childElementCount) render();
     el('status').textContent = 'Обновлено в '+new Date().toLocaleTimeString('ru-RU');
@@ -121,6 +138,7 @@ el('login').onsubmit=async e=>{
   el('error').textContent='';
   try {
     await request('login',{code:el('code').value.trim(), label:el('deviceName').value.trim() || 'Браузер'});
+    tabs?.postMessage('logout');
     el('code').value='';
     await refresh();
   } catch {el('error').textContent='Код неверный, использован или истёк. Проверьте подключение и запросите новый код.'}

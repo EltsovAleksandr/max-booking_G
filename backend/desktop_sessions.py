@@ -1,4 +1,4 @@
-"""One local demo profile per preview. All state belongs to this process."""
+"""One local demo profile per session store. All state belongs to this process."""
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -34,7 +34,8 @@ class PreviewSessions:
 
     def __init__(self, owner_id, code, clock=monotonic):
         self.profile = Profile(secrets.token_hex(8), owner_id)
-        self._root = digest(code)
+        self._root = digest(code) if code else None
+        self._entry = None
         self._clock = clock
         self._lock = Lock()
         self._sessions: dict[bytes, Session] = {}
@@ -46,12 +47,25 @@ class PreviewSessions:
             elif session.deadline <= now:
                 session.invitation = None
 
+    def employee_code(self):
+        with self._lock:
+            code = secrets.token_urlsafe(18)
+            self._entry = (digest(code), self._clock() + self.invitation_lifetime)
+            return code
+
+    def disable(self):
+        with self._lock:
+            self._entry = None
+            self._sessions.clear()
+
     def login(self, code, label, previous=''):
         with self._lock:
             now = self._clock()
             self._expire(now)
             submitted = digest(code)
-            if not secrets.compare_digest(submitted, self._root):
+            if self._entry and now < self._entry[1] and secrets.compare_digest(submitted, self._entry[0]):
+                self._entry = None
+            elif not self._root or not secrets.compare_digest(submitted, self._root):
                 for session in self._sessions.values():
                     if session.invitation and secrets.compare_digest(session.invitation, submitted):
                         session.invitation = None

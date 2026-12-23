@@ -51,3 +51,16 @@ article.adjacent{opacity:.55}
 #pairCode{font:16px monospace}
 #deviceMessage{color:var(--muted)}
 @media(max-width:500px){header{flex-wrap:wrap}header b{font-size:13px}header button{font-size:13px}#devicesDialog{padding:16px}}
+[hidden]{display:none!important}
+#teamDialog{width:min(780px,95vw);max-height:92vh;overflow:auto}
+.teamGrid{display:grid;grid-template-columns:1fr 1fr;gap:32px}
+#teamDialog label{display:block;margin:6px 0}
+#teamDialog h2,#teamDialog h3{margin:0}
+#teamDialog p{color:var(--muted);font-size:14px}
+#teamDialog input[type=checkbox]{width:auto;margin:6px 4px;accent-color:var(--accent)}
+#teamDialog select{width:100%;padding:10px;font:inherit;color:inherit;background:var(--paper);border:1px solid var(--line);border-radius:10px;margin:6px 0}
+#members form{margin-top:14px;border-top:1px solid var(--line);padding-top:10px}
+#members button{margin-right:6px}
+#teamDialog #teamStatus{font-weight:bold;color:var(--ink)}
+#teamDialog #employeeCode{font-family:monospace}
+@media(max-width:720px){.teamGrid{grid-template-columns:1fr}#teamDialog{padding:18px}}
