@@ -292,7 +292,7 @@ BEGIN
     PERFORM pg_temp.org_member_add(v_owner, v_org, pg_temp.rev(v_org), v_worker);
     PERFORM pg_temp.org_member_assign(v_owner, v_org, pg_temp.rev(v_org), v_worker, v_role, 20::smallint);
     PERFORM pg_temp.org_member_disable(v_owner, v_org, pg_temp.rev(v_org), v_worker);
-    PERFORM pg_temp.org_member_assign(v_owner, v_org, pg_temp.rev(v_org), v_worker, v_role);
+    PERFORM pg_temp.org_member_assign(v_owner, v_org, pg_temp.rev(v_org), v_worker, v_role, NULL, true);
     PERFORM pg_temp.op_expect('B09','повторно назначен, личный наследует 40',
         pg_temp.op_eff(v_org, v_worker) LIKE '%|40', pg_temp.op_eff(v_org, v_worker));
 END $$;
@@ -898,18 +898,14 @@ BEGIN
         'empty name', v_sql);
 END $$;
 
--- N44. Reserved-имена не блокируются CHECK — решение прототипа,
--- зафиксировано в README.md
+-- N44. CHANGE-029 reserves system names.
 DO $$
-DECLARE v_org bigint; v_owner bigint; v_coowner bigint; v_worker bigint;
-        v_worker2 bigint; v_other bigint; v_role bigint;
+DECLARE f record;
 BEGIN
-    SELECT * INTO v_org, v_owner, v_worker, v_worker2, v_coowner, v_other
-      FROM pg_temp.op_fixture('N44');
-    v_role := pg_temp.org_role_create(v_owner, v_org, pg_temp.rev(v_org), 'владелец'::text, 'own'::text,
-        TRUE, FALSE, FALSE, FALSE, FALSE, 30::smallint);
-    PERFORM pg_temp.op_expect('N44','reserved-имя проходит как обычное (решение прототипа)',
-        v_role IS NOT NULL, 'reserved name allowed, no CHECK');
+    SELECT * INTO f FROM pg_temp.op_fixture('N44');
+    PERFORM pg_temp.op_expect_error('N44','reserved','23514','',format(
+        'SELECT pg_temp.org_role_create(%s,%s,0,%L,%L,true,false,false,false,false,30::smallint)',
+        f.o_owner,f.o_org,'Владелец','own'));
 END $$;
 
 DO $$

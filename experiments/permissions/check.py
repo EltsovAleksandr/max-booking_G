@@ -11,8 +11,8 @@ import time
 import psycopg
 
 ROOT = Path(__file__).resolve().parent
-SCHEMA, OPS, TESTS = [(ROOT / (name + '.sql')).read_text(encoding='utf8')
-                      for name in ('schema', 'operations', 'tests')]
+SCHEMA, AUDIT, OPS, TESTS, LOG_TESTS = [(ROOT / (name + '.sql')).read_text(encoding='utf8')
+                      for name in ('schema', 'audit', 'operations', 'tests', 'audit_tests')]
 
 
 @contextmanager
@@ -106,7 +106,7 @@ def race(connect, label, first, second, expected):
         a.execute('CREATE SCHEMA ' + schema)
         for db in (a, b):
             db.execute("SET statement_timeout='10s'; SET search_path=" + schema)
-        a.execute((SCHEMA + OPS).replace('pg_temp.', schema + '.').replace(
+        a.execute((SCHEMA + AUDIT + OPS).replace('pg_temp.', schema + '.').replace(
             'CREATE TEMP TABLE', 'CREATE TABLE'))
         a.execute(SEED)
         with a.transaction():
@@ -127,6 +127,9 @@ def race(connect, label, first, second, expected):
         """).fetchone()
         if result != '40001' or state != expected:
             raise RuntimeError((label, result, state))
+        entries = b.execute('SELECT actor_id FROM tmp_activity WHERE revision=5').fetchall()
+        if entries != [(1,)] * (2 if label in ('C1','C5') else 1):
+            raise RuntimeError((label, 'wrong author or duplicate activity', entries))
         # Retry with a freshly read revision only in the test.
         if label in ('C1', 'C2', 'C4', 'C6a', 'C6b'):
             retry = execute(b, second.replace(',1,4,', ',1,5,'))
@@ -144,7 +147,7 @@ if __name__ == '__main__':
         db.add_notice_handler(lambda d: print(d.message_primary)
                               if d.message_primary.startswith('PASS') else None)
         for _ in range(2):
-            for sql in (SCHEMA, OPS, TESTS):
+            for sql in (SCHEMA, AUDIT, OPS, TESTS, LOG_TESTS):
                 db.execute(sql)
             if db.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
                 raise RuntimeError('Expected rollback')

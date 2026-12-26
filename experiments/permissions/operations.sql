@@ -91,6 +91,7 @@ BEGIN
             OR (k = 'slots.open' AND p_open_slots)
             OR (k = 'payments.correct' AND p_correct_payments)
             OR (k = 'refunds.grant' AND p_refunds);
+    PERFORM pg_temp.record_role(p_actor,p_org,v_id,'role.created',NULL);
     RETURN v_id;
 END $$;
 
@@ -104,6 +105,7 @@ CREATE OR REPLACE FUNCTION pg_temp.org_role_update(
 RETURNS bigint LANGUAGE plpgsql AS $$
 DECLARE
     v_id    bigint;
+    previous_role jsonb;
 BEGIN
     PERFORM pg_temp.op_require_owner(p_actor, p_org, p_revision);
     IF p_scope NOT IN ('none','own','org') THEN
@@ -125,6 +127,7 @@ BEGIN
         RAISE EXCEPTION 'Discount limit must be integer 0..100'
             USING ERRCODE = '22023';
     END IF;
+    previous_role:=pg_temp.role_snapshot(p_org,v_id);
     -- Clamp and record only the assignments of this role before the FK cascade.
     WITH affected AS MATERIALIZED (
         SELECT user_profile_id, personal_discount_limit AS previous
@@ -139,8 +142,8 @@ BEGIN
         RETURNING a.user_profile_id, f.previous
     )
     INSERT INTO pg_temp.tmp_org_assignment_history
-        (organization_id,user_profile_id,event,role_id,old_personal_limit,new_personal_limit,actor_profile_id)
-    SELECT p_org,user_profile_id,'limit_set',v_id,previous,p_discount_limit,p_actor FROM changed;
+        (organization_id,user_profile_id,event,role_id,old_role_id,old_personal_limit,new_personal_limit,actor_profile_id)
+    SELECT p_org,user_profile_id,'limit_set',v_id,v_id,previous,p_discount_limit,p_actor FROM changed;
     UPDATE pg_temp.tmp_org_roles
        SET schedule_scope = p_scope,
            discount_limit = p_discount_limit
@@ -156,6 +159,7 @@ BEGIN
             OR (k = 'slots.open' AND p_open_slots)
             OR (k = 'payments.correct' AND p_correct_payments)
             OR (k = 'refunds.grant' AND p_refunds);
+    PERFORM pg_temp.record_role(p_actor,p_org,v_id,'role.updated',previous_role);
     RETURN v_id;
 END $$;
 
@@ -180,18 +184,17 @@ BEGIN
         VALUES (p_org, p_profile, 'added', p_actor);
 END $$;
 
--- 4. Назначение должности. Повторное назначение снятого сотрудника
--- возвращает членство в active, но без личного лимита (CHANGE-027:
--- правило прототипа до согласования) — personal должен быть NULL.
+-- 4. Reopening membership requires an explicit confirmation.
 CREATE OR REPLACE FUNCTION pg_temp.org_member_assign(
     p_actor bigint, p_org bigint, p_revision bigint, p_profile bigint, p_role bigint,
-    p_personal_limit smallint)
+    p_personal_limit smallint, p_confirm_return boolean DEFAULT false)
 RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
     v_locked_role record;
     v_membership record;
     v_disabled   timestamptz;
     v_event      text;
+    prior_role bigint; prior_cap smallint;
 BEGIN
     PERFORM pg_temp.op_require_owner(p_actor, p_org, p_revision);
     IF p_personal_limit IS NOT NULL AND
@@ -225,10 +228,11 @@ BEGIN
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Member not found' USING ERRCODE = 'P0002';
     END IF;
+    SELECT role_id,personal_discount_limit INTO prior_role,prior_cap
+      FROM pg_temp.tmp_org_assignments WHERE organization_id=p_org AND user_profile_id=p_profile;
     IF v_membership.status = 'removed' THEN
-        IF p_personal_limit IS NOT NULL THEN
-            RAISE EXCEPTION 'Reassignment must not carry a personal limit'
-                USING ERRCODE = '23514';
+        IF p_confirm_return IS NOT TRUE THEN
+            RAISE EXCEPTION 'Confirm role and cap before reactivation' USING ERRCODE='23514';
         END IF;
         UPDATE pg_temp.tmp_org_memberships
            SET status = 'active', removed_at = NULL
@@ -248,8 +252,8 @@ BEGIN
                personal_discount_limit = EXCLUDED.personal_discount_limit;
     INSERT INTO pg_temp.tmp_org_assignment_history
         (organization_id, user_profile_id, event, role_id,
-         new_personal_limit, actor_profile_id)
-        VALUES (p_org, p_profile, v_event, p_role, p_personal_limit, p_actor);
+         old_role_id,old_personal_limit,new_personal_limit,actor_profile_id)
+        VALUES (p_org,p_profile,v_event,p_role,prior_role,prior_cap,p_personal_limit,p_actor);
 END $$;
 
 -- 5. Установка личного лимита скидки (в пределах максимума должности).
@@ -283,8 +287,8 @@ BEGIN
      WHERE organization_id = p_org AND user_profile_id = p_profile;
     INSERT INTO pg_temp.tmp_org_assignment_history
         (organization_id, user_profile_id, event, role_id,
-         old_personal_limit, new_personal_limit, actor_profile_id)
-      SELECT organization_id, user_profile_id, 'limit_set', role_id,
+         old_role_id, old_personal_limit, new_personal_limit, actor_profile_id)
+      SELECT organization_id, user_profile_id, 'limit_set', role_id, role_id,
              v_locked.personal_discount_limit, p_limit, p_actor
         FROM pg_temp.tmp_org_assignments
        WHERE organization_id = p_org AND user_profile_id = p_profile;
@@ -310,8 +314,8 @@ BEGIN
      WHERE organization_id = p_org AND user_profile_id = p_profile;
     INSERT INTO pg_temp.tmp_org_assignment_history
         (organization_id, user_profile_id, event, role_id,
-         old_personal_limit, new_personal_limit, actor_profile_id)
-        VALUES (p_org, p_profile, 'limit_cleared', v_role, previous, NULL, p_actor);
+         old_role_id, old_personal_limit, new_personal_limit, actor_profile_id)
+        VALUES (p_org, p_profile, 'limit_cleared', v_role, v_role, previous, NULL, p_actor);
 END $$;
 
 -- 7. Отключение сотрудника. Триггер снимает назначение; профиль,
@@ -321,6 +325,7 @@ CREATE OR REPLACE FUNCTION pg_temp.org_member_disable(
 RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
     v_status text;
+    prior_role bigint; prior_cap smallint;
 BEGIN
     PERFORM pg_temp.op_require_owner(p_actor, p_org, p_revision);
     SELECT status INTO v_status FROM pg_temp.tmp_org_memberships
@@ -332,12 +337,14 @@ BEGIN
     IF v_status = 'removed' THEN
         RAISE EXCEPTION 'Member already disabled' USING ERRCODE = '22023';
     END IF;
+    SELECT role_id,personal_discount_limit INTO prior_role,prior_cap
+      FROM pg_temp.tmp_org_assignments WHERE organization_id=p_org AND user_profile_id=p_profile;
     UPDATE pg_temp.tmp_org_memberships
        SET status = 'removed', removed_at = clock_timestamp()
      WHERE organization_id = p_org AND user_profile_id = p_profile;
     INSERT INTO pg_temp.tmp_org_assignment_history
-        (organization_id, user_profile_id, event, actor_profile_id)
-        VALUES (p_org, p_profile, 'disabled', p_actor);
+        (organization_id,user_profile_id,event,actor_profile_id,old_role_id,old_personal_limit)
+        VALUES (p_org,p_profile,'disabled',p_actor,prior_role,prior_cap);
 END $$;
 
 -- 8. Эффективные права профиля в организации. Владельцу — всё (org scope,
@@ -522,3 +529,22 @@ LANGUAGE sql STABLE AS $$
     WHERE v.organization_id=p_org
       AND pg_temp.org_visible_schedule(p_actor,p_org,p_actor,v.staff_id)
 $$;
+
+ALTER TABLE pg_temp.tmp_org_roles ADD CONSTRAINT reserved_role_name
+CHECK (lower(pg_temp.op_canonical_role_name(name)) NOT IN
+    ('владелец','основной владелец','совладелец','владелец платформы',
+     'суперадминистратор','техническая поддержка платформы','super admin'));
+
+CREATE OR REPLACE FUNCTION pg_temp.org_role_rename(
+    actor bigint, org bigint, expected bigint, role_key bigint, new_name text)
+RETURNS void LANGUAGE plpgsql AS $$
+DECLARE previous jsonb;
+BEGIN
+    PERFORM pg_temp.op_require_owner(actor,org,expected);
+    previous:=pg_temp.role_snapshot(org,role_key);
+    IF previous IS NULL THEN RAISE no_data_found; END IF;
+    IF length(new_name)>48 OR new_name IS NULL THEN RAISE invalid_parameter_value; END IF;
+    UPDATE pg_temp.tmp_org_roles SET name=pg_temp.op_canonical_role_name(new_name)
+     WHERE organization_id=org AND id=role_key;
+    PERFORM pg_temp.record_role(actor,org,role_key,'role.renamed',previous);
+END $$;
