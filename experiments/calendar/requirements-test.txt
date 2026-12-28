@@ -1,0 +1,4 @@
+# Only for this isolated prototype's parser tests, not application dependencies.
+icalendar==6.3.2
+python-dateutil==4.0.0
+tzdata==2026.6
