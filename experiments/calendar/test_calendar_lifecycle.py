@@ -700,3 +700,16 @@ class TestLifecycle(TestCase):
             state=r.state
         self.assertEqual(len(state.receipts),51)
         self.assertEqual(self.apply(state,self.creation).state,state)
+
+    def test_delivery_matches_exported_event_through_cancellation(self):
+        moved = self.update(starts_at=CONTENT.starts_at + H, ends_at=CONTENT.ends_at + H)
+        cancelled = self.apply(moved.state, self.op(3, ChangeKind.CANCEL_OWNER, None))
+        for version, result in enumerate((self.result, moved, cancelled)):
+            with self.subTest(version=version):
+                raw = render_event(result.state, now=CANCELLED, namespace=DEMO_NAMESPACE)
+                event = Calendar.from_ical(raw).walk("VEVENT")[0]
+                self.assertEqual(result.delivery.uid, str(event["UID"]))
+                self.assertEqual(result.delivery.uid, self.s.uid)
+                self.assertEqual(result.delivery.sequence, int(event["SEQUENCE"]))
+                self.assertEqual(result.delivery.sequence, version)
+                self.assertEqual(result.delivery.idempotency_key, f"{self.s.uid}:{version}")
