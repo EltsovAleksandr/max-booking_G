@@ -13,7 +13,7 @@ from .calendar_validation import CalendarValidationError, local_datetime
 from .example_data import DEMO_NAMESPACE
 from .ics_generator import make_uid, generate_ics
 from .mobile_calendar import (Context, Evidence, Goal, Method, Platform, Provider,
-                              confirmed_copy, connection_plan)
+                              _checked_route, confirmed_copy, connection_plan)
 from .mobile_calendar_examples import (BASE_DATE, ZONES, change, content, create,
                                        example_files, short_reminder)
 from .subscription_tokens import SecretLink, SubscriptionError, new_token, secret_link
@@ -291,9 +291,9 @@ class MobilePlanTests(unittest.TestCase):
         token = new_token(lambda n: bytes(range(n)))
         base = "https://calendar.example.invalid/subscriptions"
         link = secret_link(base, token)
-        self.assertEqual(confirmed_copy(link, trusted_base_url=base, user_confirmed=True), link)
+        self.assertEqual(_checked_route(link, trusted_base_url=base, user_confirmed=True), link)
         self.assertNotIn(token, repr(link))
-        self.assertNotIn(token, repr(confirmed_copy(link, trusted_base_url=base, user_confirmed=True)))
+        self.assertNotIn(token, repr(_checked_route(link, trusted_base_url=base, user_confirmed=True)))
         for bad, origin, confirm in (
             (link, base, False), (link, base, 1),
             (SecretLink(token, link.url.replace("https:", "http:")), base, True),
@@ -306,7 +306,61 @@ class MobilePlanTests(unittest.TestCase):
         ):
             with self.subTest(confirmation=type(confirm).__name__):
                 with self.assertRaises(SubscriptionError) as raised:
-                    confirmed_copy(bad, trusted_base_url=origin, user_confirmed=confirm)  # type: ignore[arg-type]
+                    _checked_route(bad, trusted_base_url=origin, user_confirmed=confirm)  # type: ignore[arg-type]
                 self.assertNotIn(token, str(raised.exception))
                 self.assertNotIn(link.url, str(raised.exception))
                 self.assertTrue(raised.exception.__suppress_context__ or raised.exception.__context__ is None)
+
+
+class MobileCopyTests(unittest.TestCase):
+    def setUp(self):
+        from .subscription_test_support import fixture
+        self.repo, self.clock, self.manager, _ = fixture()
+        self.issued = self.manager.create(1, name="Test", request_id="one")
+
+    def copy(self, issued, profile=1, confirmed=True, sid=None):
+        from .subscription_test_support import BASE_URL
+        return confirmed_copy(issued.link, trusted_base_url=BASE_URL, user_confirmed=confirmed,
+                              repository=self.repo, authenticated_profile_id=profile,
+                              subscription_id=issued.subscription.id if sid is None else sid)
+
+    def test_owner_and_explicit_action(self):
+        self.assertEqual(self.copy(self.issued), self.issued.link)
+        self.assertIsNone(self.manager.list(1)[0].last_used_at)
+        for kwargs in (dict(profile=2), dict(profile=True), dict(confirmed=False),
+                       dict(confirmed=1), dict(sid=2)):
+            with self.assertRaises(SubscriptionError):
+                self.copy(self.issued, **kwargs)
+
+    def test_rotation_and_pause(self):
+        from .calendar_subscriptions import SubscriptionStatus
+        new = self.manager.rotate(1, self.issued.subscription.id, expected_revision=1)
+        with self.assertRaises(SubscriptionError):
+            self.copy(self.issued)
+        self.assertEqual(self.copy(new), new.link)
+        self.manager.set_status(1, new.subscription.id, expected_revision=2,
+                                status=SubscriptionStatus.DISABLED)
+        with self.assertRaises(SubscriptionError):
+            self.copy(new)
+
+    def test_bulk_revoke_and_deletion(self):
+        self.manager.revoke_all(1, request_id="all")
+        with self.assertRaises(SubscriptionError):
+            self.copy(self.issued)
+        other = self.manager.create(1, name="New", request_id="new")
+        self.repo.delete_profile(1, now=self.clock.now)
+        with self.assertRaises(SubscriptionError):
+            self.copy(other)
+
+    def test_membership_loss(self):
+        from .test_calendar_access import AccessTests
+        from .calendar_scopes import ScopeKind
+        f = AccessTests()
+        f.setUp()
+        self.repo = f.repo
+        issued = f.issue(f.scope(ScopeKind.STAFF_SELF, 2))
+        self.assertEqual(self.copy(issued), issued.link)
+        f.member_update(2, active=False)
+        f.member_update(2, active=True)
+        with self.assertRaises(SubscriptionError):
+            self.copy(issued)

@@ -2,7 +2,9 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
-from .subscription_tokens import SecretLink, SubscriptionError, secret_link
+from .calendar_subscriptions import SubscriptionStatus, positive_id
+from .subscription_repository import SubscriptionRepository
+from .subscription_tokens import AccessDenied, token_digest, SecretLink, SubscriptionError, secret_link
 
 
 class Platform(StrEnum):
@@ -143,7 +145,7 @@ def connection_plan(platform: Platform, context: Context, provider: Provider,
     return ConnectionPlan(tuple(choices), WARNING)
 
 
-def confirmed_copy(link: SecretLink, *, trusted_base_url: str,
+def _checked_route(link: SecretLink, *, trusted_base_url: str,
                    user_confirmed: bool) -> SecretLink:
     """Return the existing opaque secret only to the caller's explicit copy UI.
 
@@ -162,3 +164,27 @@ def confirmed_copy(link: SecretLink, *, trusted_base_url: str,
     except (ValueError, TypeError, AttributeError):
         raise SubscriptionError("Invalid calendar link") from None
     return expected
+
+
+def confirmed_copy(link: SecretLink, *, trusted_base_url: str, user_confirmed: bool,
+                   repository: SubscriptionRepository, authenticated_profile_id: int,
+                   subscription_id: int) -> SecretLink:
+    """Trusted adapter supplies the verified session profile, repo and route.
+
+    Only validate a secret already held by the caller. Never recover a token
+    from storage. Actual clipboard access remains outside this prototype.
+    """
+    positive_id(authenticated_profile_id)
+    positive_id(subscription_id)
+    checked = _checked_route(link, trusted_base_url=trusted_base_url,
+                             user_confirmed=user_confirmed)
+    with repository.read_transaction() as tx:
+        record = tx.find_digest(token_digest(checked.token))
+        if (record is None or record.subscription.id != subscription_id
+                or record.subscription.profile_id != authenticated_profile_id
+                or record.subscription.status is not SubscriptionStatus.ACTIVE
+                or not tx.profile_active(authenticated_profile_id)):
+            raise AccessDenied("Calendar unavailable")
+        # Same live scope check as feed reads, without updating last_used_at.
+        tx.feed_snapshot(record.subscription)
+        return checked
