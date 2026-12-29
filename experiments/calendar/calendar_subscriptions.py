@@ -219,8 +219,10 @@ class SubscriptionManager:
             return IssuedSubscription(sub, link)
 
     def list(self, profile_id: int) -> tuple[Subscription, ...]:
-        with self._repo.transaction() as tx:
-            self._authorize(tx, profile_id)
+        with self._repo.read_transaction() as tx:
+            positive_id(profile_id)
+            if not tx.profile_active(profile_id):
+                raise AccessDenied("Calendar unavailable")
             return tx.list_owned(profile_id)
 
     def configure(self, profile_id: int, subscription_id: int, *, expected_revision: int,

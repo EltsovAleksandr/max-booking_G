@@ -2,7 +2,7 @@
 
 No live authorization, I/O, persistence or real administrative endpoint.
 """
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -66,6 +66,11 @@ class ScopedMemoryRepository(MemorySubscriptionRepository):
         self._blocks: tuple[TimeBlock, ...] = ()
         self._epoch = 0
         self._audit: list[AuditEntry] = []
+        # Derived candidates, never permissions. All access remains checked
+        # against the immutable authoritative directory under the same lock.
+        self._policy_cache: AccessPolicy | None = None
+        self._booking_index: tuple[dict[int, set[tuple[int,int]]], dict[int, set[tuple[int,int]]],
+                                   dict[tuple[int,int], set[tuple[int,int]]]] | None = None
 
     @contextmanager
     def transaction(self) -> Iterator[SubscriptionTransaction]:
@@ -79,7 +84,63 @@ class ScopedMemoryRepository(MemorySubscriptionRepository):
             except BaseException:
                 del self._audit[audit_size:]
                 self._directory, self._access, self._blocks, self._epoch = backup
+                # Discard derived state at *each* rollback, including nested
+                # and outer failures. The next reader rebuilds from restored facts.
+                self._booking_index = None
+                self._policy_cache = None
                 raise
+
+    def _policy(self) -> AccessPolicy:
+        cached = self._policy_cache
+        if cached is None or cached.directory is not self._directory:
+            cached = AccessPolicy(self._directory)
+            self._policy_cache = cached
+        return cached
+
+    def _index_add(self, access: BookingAccess) -> None:
+        if self._booking_index is None:
+            return
+        orgs, clients, staff = self._booking_index
+        key = (access.organization_id, access.booking_id)
+        orgs.setdefault(access.organization_id, set()).add(key)
+        if access.client_profile_id is not None:
+            clients.setdefault(access.client_profile_id, set()).add(key)
+        staff.setdefault((access.organization_id, access.staff_id), set()).add(key)
+
+    def _index_change(self, old: BookingAccess | None, access: BookingAccess) -> None:
+        if self._booking_index is None:
+            return
+        if old is not None and old.staff_id != access.staff_id:
+            staff = self._booking_index[2]
+            key = (old.organization_id, old.staff_id)
+            staff[key].remove((old.organization_id, old.booking_id))
+            if not staff[key]:
+                del staff[key]
+        # Client and organization identity are immutable in publish_booking.
+        self._index_add(access)
+
+    def _candidate_keys(self, profile: int, scope: CalendarScope,
+                        policy: AccessPolicy) -> Iterable[tuple[int, int]]:
+        if self._booking_index is None:
+            self._booking_index = ({}, {}, {})
+            try:
+                for access in self._access.values():
+                    self._index_add(access)
+            except BaseException:
+                self._booking_index = None
+                raise
+        orgs, clients, staff = self._booking_index
+        if scope.kind is ScopeKind.PERSONAL_BOOKINGS:
+            return sorted(clients.get(profile, set()))
+        if scope.kind is ScopeKind.PERSONAL_BUSY:
+            return ()
+        if scope.kind is ScopeKind.STAFF_SELF:
+            return sorted(key for oid in scope.organizations for sid in policy.own_staff(profile, oid)
+                          for key in staff.get((oid, sid), set()))
+        oid = next(iter(scope.organizations))
+        if scope.kind in (ScopeKind.STAFF_SELECTED, ScopeKind.STAFF_GROUP):
+            return sorted(key for sid in scope.staff for key in staff.get((oid, sid), set()))
+        return sorted(orgs.get(oid, set()))
 
     @property
     def epoch(self) -> int:
@@ -122,7 +183,7 @@ class ScopedMemoryRepository(MemorySubscriptionRepository):
                 raise SubscriptionError("Staff identities cannot be reused")
             # New consent can only be issued via the verified master's command.
             # Remove invalid shares as part of the authority transition.
-            prior_policy = AccessPolicy(self._directory)
+            prior_policy = self._policy()
             policy = AccessPolicy(directory)
             old_shares = self._directory.busy_shares
             shares = frozenset(key for key in old_shares if policy.share_valid(key))
@@ -201,7 +262,7 @@ class ScopedMemoryRepository(MemorySubscriptionRepository):
             self._epoch += 1
 
     def _valid_access(self, access: BookingAccess) -> None:
-        policy = AccessPolicy(self._directory)
+        policy = self._policy()
         if (access.organization_id not in policy.orgs
                 or (access.organization_id, access.staff_id) not in policy.staff):
             raise SubscriptionError("Booking resource outside organization")
@@ -223,7 +284,7 @@ class ScopedMemoryRepository(MemorySubscriptionRepository):
                     raise RevisionConflict("Duplicate booking access conflict")
                 return result
             self._valid_access(access)
-            if operation.kind is ChangeKind.CREATE and AccessPolicy(self._directory).orgs[
+            if operation.kind is ChangeKind.CREATE and self._policy().orgs[
                     access.organization_id].status is not OrganizationStatus.ACTIVE:
                 raise AccessDenied("Organization does not accept new bookings")
             old = self._access.get(key)
@@ -242,6 +303,7 @@ class ScopedMemoryRepository(MemorySubscriptionRepository):
                     after=(("organization_id", access.organization_id), ("staff_id", access.staff_id)))
             self._states[key] = result.state
             self._access[key] = access
+            self._index_change(old, access)
             self._epoch += 1
             return result
 
@@ -279,7 +341,7 @@ class ScopedMemoryRepository(MemorySubscriptionRepository):
                 raise RevisionConflict("Time blocks revision conflict")
             if not isinstance(blocks, tuple) or any(not isinstance(b, TimeBlock) for b in blocks):
                 raise SubscriptionError("Invalid time blocks")
-            policy = AccessPolicy(self._directory)
+            policy = self._policy()
             seen = set()
             previous = {(b.kind, b.organization_id, b.subject_id, b.id): b for b in self._blocks}
             for block in blocks:
@@ -303,7 +365,7 @@ class ScopedMemoryRepository(MemorySubscriptionRepository):
         with self.transaction():
             super().delete_profile(profile_id, now=now)
             shares = frozenset(key for key in self._directory.busy_shares
-                               if AccessPolicy(self._directory).staff[key].profile_id != profile_id)
+                               if self._policy().staff[key].profile_id != profile_id)
             self._directory = replace(self._directory, busy_shares=shares,
                                       busy_consent=self._directory.busy_consent - {profile_id})
             self._blocks = tuple(b for b in self._blocks
@@ -324,18 +386,19 @@ class ScopedMemoryRepository(MemorySubscriptionRepository):
     def validate_scope(self, profile_id: int, scope: CalendarScope) -> None:
         if not self.profile_active(profile_id):
             raise AccessDenied("Calendar unavailable")
-        AccessPolicy(self._directory).check_scope(profile_id, scope)
+        self._policy().check_scope(profile_id, scope)
 
     def insert(self, sub: Subscription, digest: bytes, request_id: str) -> None:
         self.validate_scope(sub.profile_id, sub.scope)
-        AccessPolicy(self._directory).check_scope(sub.profile_id, sub.scope, require_all=True)
+        self._policy().check_scope(sub.profile_id, sub.scope, require_all=True)
         super().insert(sub, digest, request_id)
 
     def feed_snapshot(self, sub: Subscription) -> FeedSnapshot:
         self.validate_scope(sub.profile_id, sub.scope)
-        policy = AccessPolicy(self._directory)
+        policy = self._policy()
         entries: list[FeedEntry] = []
-        for key, state in self._states.items():
+        for key in self._candidate_keys(sub.profile_id, sub.scope, policy):
+            state = self._states[key]
             access = self._access.get(key)
             if access is not None:
                 grant = policy.booking_grant(sub.profile_id, sub.scope, state, access)
@@ -350,7 +413,7 @@ class ScopedMemoryRepository(MemorySubscriptionRepository):
 
     def _administrative_snapshot(self, context: AdministrativeContext,
                                  scope: CalendarScope) -> FeedSnapshot:
-        policy = AccessPolicy(self._directory)
+        policy = self._policy()
         if (not self.profile_active(context.profile_id)
                 or context.profile_id not in self._directory.platform_admins
                 or scope.kind not in (ScopeKind.ORGANIZATION, ScopeKind.DEPARTMENT,
@@ -363,7 +426,8 @@ class ScopedMemoryRepository(MemorySubscriptionRepository):
                     scope.department not in policy.orgs[oid].departments)):
             raise AccessDenied("Calendar unavailable")
         entries = []
-        for key, state in self._states.items():
+        for key in self._candidate_keys(context.profile_id, scope, policy):
+            state = self._states[key]
             access = self._access.get(key)
             if (access is not None and access.source_revision == state.source_revision
                     and policy.staff_in_scope(context.profile_id, scope, key[0], access.staff_id)):
@@ -465,7 +529,7 @@ class ScopedMemoryRepository(MemorySubscriptionRepository):
         key = (organization_id, staff_id)
         signature: tuple[object, ...] = ("busy_share", key, enabled, expected_epoch)
         with self.transaction():
-            policy = AccessPolicy(self._directory)
+            policy = self._policy()
             staff = policy.staff.get(key)
             if (not self.profile_active(profile_id) or staff is None or staff.profile_id != profile_id
                     or (enabled and not policy.share_valid(key))):
