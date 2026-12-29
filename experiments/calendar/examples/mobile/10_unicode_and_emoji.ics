@@ -1,0 +1,31 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Booking Calendar//ICS Export 1//EN
+CALSCALE:GREGORIAN
+BEGIN:VEVENT
+UID:07ac7bbab5c247fc4b29e102d7c64c279a16aaacaed0e9d59700e922092a9eac
+DTSTAMP:20261229T040000Z
+DTSTART:20270106T110000Z
+DTEND:20270106T120000Z
+CREATED:20261229T040000Z
+LAST-MODIFIED:20261229T040000Z
+SEQUENCE:0
+STATUS:CONFIRMED
+SUMMARY:Тренировка 🏂\, запятая\; точка
+LOCATION:Вымышленный адрес\, учебный стенд
+DESCRIPTION:Организация: Спортзал «Демо»\nМаст
+ ер: Тренер Д\nУслуга: Тренировка 🏂\nКирил
+ лица\, emoji 🐈\; обратная черта \\ и\nновая ст
+ рока.
+BEGIN:VALARM
+TRIGGER:-PT1440M
+ACTION:DISPLAY
+DESCRIPTION:Тренировка 🏂\, запятая\; точка
+END:VALARM
+BEGIN:VALARM
+TRIGGER:-PT120M
+ACTION:DISPLAY
+DESCRIPTION:Тренировка 🏂\, запятая\; точка
+END:VALARM
+END:VEVENT
+END:VCALENDAR
