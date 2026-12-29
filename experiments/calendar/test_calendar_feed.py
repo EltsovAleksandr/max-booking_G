@@ -457,6 +457,9 @@ class FeedTests(unittest.TestCase):
     def test_reminder_intervals_update(self):
         booking(self.repo)
         change(self.repo, content=replace(CONTENT, reminders=(15, 60, 120)))
+        # CHANGE-040/044: CRM intervals do not override the personal subscription.
+        self.assertEqual(len(self.event().walk("VALARM")), 2)
+        self.configure(replace(FULL, reminder_minutes=(15, 60, 120)))
         self.assertEqual(len(self.event().walk("VALARM")), 3)
 
     def test_move_reminders_recalculated(self):

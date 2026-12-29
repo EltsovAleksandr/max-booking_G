@@ -147,6 +147,9 @@ def validate_event(event: BookingEvent, *, now: datetime, namespace: UUID) -> No
     for value in (event.organization, event.staff, event.service, event.address, event.description):
         validate_text(value)
     validate_url(event.url)
+    if event.color is not None and (not isinstance(event.color, str)
+                                    or not re.fullmatch(r"#[0-9A-Fa-f]{6}", event.color)):
+        raise CalendarValidationError("Invalid calendar color")
     reminders = event.reminders
     if not isinstance(reminders, tuple) or len(reminders) > 3:
         raise CalendarValidationError("At most three reminder intervals in a tuple")

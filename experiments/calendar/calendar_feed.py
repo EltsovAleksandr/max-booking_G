@@ -6,7 +6,7 @@ from hashlib import sha256
 import re
 from uuid import UUID
 
-from .calendar_scopes import TimeBlock
+from .calendar_scopes import BlockPresentation, TimeBlock, resolve_color
 from .calendar_projection import block_uid, render_block
 from .calendar_changes import BookingStatus
 from .calendar_models import BookingEvent
@@ -45,11 +45,11 @@ def _project(entry: FeedEntry, settings: SubscriptionSettings) -> BookingEvent:
         details.append(event.description)
     if allowed(DisplayField.PRICE) and grant.price_kopecks is not None:
         rub, kop = divmod(grant.price_kopecks, 100)
-        details.append(f"Стоимость услуги: {rub}.{kop:02d} RUB")
+        details.append(f"{'Фактическая стоимость' if grant.actual_price else 'Стоимость услуги'}: {rub}.{kop:02d} RUB")
     if (allowed(DisplayField.PHONE) and grant.is_master and grant.phone_permission
             and grant.phone):
         details.append("Телефон клиента: " + grant.phone)
-    alarms = (event.reminders if settings.show_reminders
+    alarms = (settings.reminder_minutes if settings.show_reminders
               and DisplayField.REMINDERS in grant.fields
               and entry.state.crm_status is BookingStatus.CONFIRMED else ())
     # Never reuse arbitrary summary or URL; derive summary from authorized labels.
@@ -59,11 +59,14 @@ def _project(entry: FeedEntry, settings: SubscriptionSettings) -> BookingEvent:
                    service=event.service if allowed(DisplayField.SERVICE) else None,
                    staff=event.staff if allowed(DisplayField.STAFF) else None,
                    address=event.address if allowed(DisplayField.ADDRESS) else None,
-                   description="\n".join(details) or None, url=None, reminders=alarms)
+                   description="\n".join(details) or None, url=None, reminders=alarms,
+                   color=resolve_color(settings.color,
+                        entry.staff_color if allowed(DisplayField.STAFF) else None,
+                        entry.organization_color if allowed(DisplayField.ORGANIZATION) else None))
 
 
 def render_feed(entries: Iterable[FeedEntry], settings: SubscriptionSettings, *,
-                now: datetime, namespace: UUID, blocks: Iterable[TimeBlock] = ()) -> bytes:
+                now: datetime, namespace: UUID, blocks: Iterable[TimeBlock | BlockPresentation] = ()) -> bytes:
     current = utc_datetime(now)
     timezone = zone(settings.timezone)
     local_day = current.astimezone(timezone).date().toordinal()
@@ -89,18 +92,19 @@ def render_feed(entries: Iterable[FeedEntry], settings: SubscriptionSettings, *,
     ordered = sorted(selected.values(), key=lambda e: (
         utc_datetime(e.starts_at), e.organization_id, e.booking_id))
     metadata = _fold("X-WR-TIMEZONE:" + _text(settings.timezone)) + b"\r\n"
-    unique_blocks: dict[str, TimeBlock] = {}
-    for block in blocks:
+    unique_blocks: dict[str, BlockPresentation] = {}
+    for raw in blocks:
+        block = raw if isinstance(raw, BlockPresentation) else BlockPresentation(block=raw)
         uid = block_uid(block, namespace)
         if uid in unique_blocks and unique_blocks[uid] != block:
             raise SubscriptionError("Conflicting time blocks")
         unique_blocks[uid] = block
-    block_body = b"".join(render_block(block, now=current, namespace=namespace)
+    block_body = b"".join(render_block(block, now=current, namespace=namespace, subscription_color=settings.color)
                           for uid, block in sorted(unique_blocks.items(),
-                              key=lambda pair: (utc_datetime(pair[1].starts_at), pair[0]))
+                              key=lambda pair: (utc_datetime(pair[1].block.starts_at), pair[0]))
                           if (local_day - settings.past_days <=
-                              (utc_datetime(block.ends_at) - timedelta(microseconds=1)).astimezone(timezone).date().toordinal()
-                              and utc_datetime(block.starts_at).astimezone(timezone).date().toordinal()
+                              (utc_datetime(block.block.ends_at) - timedelta(microseconds=1)).astimezone(timezone).date().toordinal()
+                              and utc_datetime(block.block.starts_at).astimezone(timezone).date().toordinal()
                               <= local_day + settings.future_days))
     if not ordered:
         return _HEADER + metadata + (block_body or _EMPTY_COMPONENT) + b"END:VCALENDAR\r\n"
@@ -158,6 +162,7 @@ class CalendarFeed:
                 etag = '"' + sha256(body).hexdigest() + '"'
                 headers = _CACHE + (("Content-Type", "text/calendar; charset=utf-8"),
                                     ("ETag", etag))
+                tx.record_use(sub.id, now=now)
                 if _matches_etag(if_none_match, etag):
                     return FeedResponse(304, headers)
                 return FeedResponse(200, headers, body)

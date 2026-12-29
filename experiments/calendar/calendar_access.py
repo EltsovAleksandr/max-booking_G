@@ -7,7 +7,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from .calendar_changes import BookingStatus, CalendarState
-from .calendar_scopes import Authority, BlockKind, CalendarScope, ScopeKind, TimeBlock, identity, ids, validate_color
+from .calendar_scopes import Authority, BlockKind, BlockPresentation, CalendarScope, ScopeKind, TimeBlock, identity, ids, validate_color
+from .calendar_validation import validate_text
 from .subscription_repository import DisplayField, EventGrant
 from .subscription_tokens import AccessDenied, SubscriptionError
 
@@ -42,6 +43,7 @@ class Staff:
     active: bool = True
     department: int | None = None
     color: str | None = None
+    display_name: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         for value in (self.organization_id, self.id, self.profile_id):
@@ -49,6 +51,7 @@ class Staff:
         if self.department is not None:
             identity(self.department)
         validate_color(self.color)
+        validate_text(self.display_name)
         if type(self.active) is not bool:
             raise SubscriptionError("Invalid active flag")
 
@@ -103,12 +106,16 @@ class BookingAccess:
     client_profile_id: int | None
     staff_id: int
     approved: EventGrant = field(repr=False)
+    historical_price_kopecks: int | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         for value in (self.organization_id, self.booking_id, self.source_revision, self.staff_id):
             identity(value)
         if self.client_profile_id is not None:
             identity(self.client_profile_id)
+        if self.historical_price_kopecks is not None and (type(self.historical_price_kopecks) is not int
+                or not 0 <= self.historical_price_kopecks <= 2**63 - 1):
+            raise SubscriptionError("Invalid actual historical price")
         if not isinstance(self.approved, EventGrant):
             raise SubscriptionError("Invalid approved fields")
 
@@ -121,6 +128,7 @@ class Directory:
     memberships: tuple[Membership, ...] = ()
     busy_consent: frozenset[int] = frozenset()
     platform_admins: frozenset[int] = frozenset()
+    busy_shares: frozenset[tuple[int, int]] = frozenset()
 
     def __post_init__(self) -> None:
         identity(self.revision)
@@ -138,6 +146,15 @@ class Directory:
                 or len({(s.organization_id, s.profile_id) for s in self.staff if s.active})
                    != sum(s.active for s in self.staff)):
             raise SubscriptionError("Duplicate directory identity")
+        if not isinstance(self.busy_shares, frozenset):
+            raise SubscriptionError("Invalid consent collection")
+        for key in self.busy_shares:
+            if not isinstance(key, tuple) or len(key) != 2:
+                raise SubscriptionError("Invalid consent identity")
+            identity(key[0])
+            identity(key[1])
+            if key not in staff:
+                raise SubscriptionError("Consent outside organization")
         for s in self.staff:
             org = orgs.get(s.organization_id)
             if org is None or (s.department is not None and s.department not in org.departments):
@@ -178,7 +195,7 @@ class AccessPolicy:
         return rights.schedule and (rights.all_staff or staff.id in rights.staff
                                     or staff.department in rights.departments)
 
-    def check_scope(self, profile: int, scope: CalendarScope) -> None:
+    def check_scope(self, profile: int, scope: CalendarScope, *, require_all: bool = False) -> None:
         kind = scope.kind
         if kind is ScopeKind.PERSONAL_BOOKINGS:
             return
@@ -207,9 +224,10 @@ class AccessPolicy:
                 return
             if kind is ScopeKind.DEPARTMENT and (rights.all_staff or scope.department in rights.departments):
                 return
-            if kind in (ScopeKind.STAFF_SELECTED, ScopeKind.STAFF_GROUP) and all(
-                    s is not None and self.admin_staff(rights, s) for s in selected):
-                return
+            if kind in (ScopeKind.STAFF_SELECTED, ScopeKind.STAFF_GROUP):
+                permitted = [s is not None and self.admin_staff(rights, s) for s in selected]
+                if (all(permitted) if require_all else any(permitted)):
+                    return
         raise AccessDenied("Calendar unavailable")
 
     def staff_in_scope(self, profile: int, scope: CalendarScope, oid: int, sid: int) -> bool:
@@ -225,6 +243,20 @@ class AccessPolicy:
         if scope.kind is ScopeKind.DEPARTMENT:
             return staff.department == scope.department
         return scope.kind is ScopeKind.ORGANIZATION
+
+    def ordinary_staff_allowed(self, profile: int, scope: CalendarScope, oid: int, sid: int) -> bool:
+        if not self.staff_in_scope(profile, scope, oid, sid):
+            return False
+        if scope.authority is Authority.ADMIN:
+            member = self.member(oid, profile)
+            staff = self.staff.get((oid, sid))
+            return member is not None and staff is not None and self.admin_staff(member.admin, staff)
+        return True
+
+    def share_valid(self, key: tuple[int, int]) -> bool:
+        staff = self.staff.get(key)
+        return (staff is not None and staff.profile_id in self.directory.busy_consent
+                and staff.id in self.own_staff(staff.profile_id, staff.organization_id))
 
     def booking_grant(self, profile: int, scope: CalendarScope, state: CalendarState,
                       access: BookingAccess) -> EventGrant | None:
@@ -243,15 +275,19 @@ class AccessPolicy:
         if scope.kind is ScopeKind.PERSONAL_BOOKINGS:
             if access.client_profile_id != profile:
                 return None
-            if org.status is OrganizationStatus.DELETED and state.crm_status is not BookingStatus.COMPLETED:
+            if org.status is OrganizationStatus.DELETED and state.crm_status is BookingStatus.CONFIRMED:
                 return None
             if org.status is OrganizationStatus.ARCHIVED and state.crm_status is BookingStatus.CONFIRMED:
                 return None
             allowed = approved.fields
+            if org.status is OrganizationStatus.DELETED:
+                # Archived customer history survives independently of active
+                # staff; no staff contact/description/address from CRM.
+                allowed &= {DisplayField.ORGANIZATION, DisplayField.SERVICE, DisplayField.PRICE}
         elif scope.kind is ScopeKind.PERSONAL_BUSY:
             return None
         else:
-            if not self.staff_in_scope(profile, scope, oid, access.staff_id):
+            if not self.ordinary_staff_allowed(profile, scope, oid, access.staff_id):
                 return None
             member = self.member(oid, profile)
             if member is None:
@@ -266,15 +302,41 @@ class AccessPolicy:
                 allowed = approved.fields & member.admin.fields
         if not (master and phone):
             allowed = allowed - {DisplayField.PHONE}
+        price = approved.price_kopecks
+        actual_price = False
+        if scope.kind is ScopeKind.PERSONAL_BOOKINGS and state.crm_status is not BookingStatus.CONFIRMED:
+            if access.historical_price_kopecks is not None or org.status is OrganizationStatus.DELETED:
+                price = access.historical_price_kopecks
+                actual_price = price is not None
         return EventGrant(fields=allowed, is_master=master, phone_permission=phone,
-                          price_kopecks=approved.price_kopecks if DisplayField.PRICE in allowed else None,
-                          phone=approved.phone if DisplayField.PHONE in allowed else None)
+                          price_kopecks=price if DisplayField.PRICE in allowed else None,
+                          phone=approved.phone if DisplayField.PHONE in allowed else None,
+                          actual_price=actual_price and DisplayField.PRICE in allowed)
+
+    def block_presentations(self, profile: int, scope: CalendarScope,
+                            block: TimeBlock) -> tuple[BlockPresentation, ...]:
+        self.check_scope(profile, scope)
+        management = scope.authority in (Authority.ADMIN, Authority.OWNER)
+        if block.kind is BlockKind.PERSONAL_BUSY:
+            if (scope.kind in (ScopeKind.PERSONAL_BUSY, ScopeKind.STAFF_SELF)
+                    and block.subject_id == profile and profile in self.directory.busy_consent
+                    and self.has_staff_role(profile)):
+                return (BlockPresentation(block=block),)
+            if not management:
+                return ()
+            return tuple(BlockPresentation(block=block, staff_name=staff.display_name,
+                         staff_color=staff.color, organization_color=self.orgs[staff.organization_id].color,
+                         shared_identity=(staff.organization_id, staff.id), describe_kind=True)
+                         for key in self.directory.busy_shares
+                         if self.share_valid(key) and (staff := self.staff[key]).profile_id == block.subject_id
+                         and self.ordinary_staff_allowed(profile, scope, *key))
+        if block.organization_id is None or not self.ordinary_staff_allowed(
+                profile, scope, block.organization_id, block.subject_id):
+            return ()
+        staff = self.staff[(block.organization_id, block.subject_id)]
+        return (BlockPresentation(block=block, staff_name=staff.display_name if management else None,
+                    staff_color=staff.color, organization_color=self.orgs[block.organization_id].color,
+                    describe_kind=management),)
 
     def block_allowed(self, profile: int, scope: CalendarScope, block: TimeBlock) -> bool:
-        self.check_scope(profile, scope)
-        if block.kind is BlockKind.PERSONAL_BUSY:
-            return (scope.kind in (ScopeKind.PERSONAL_BUSY, ScopeKind.STAFF_SELF)
-                    and block.subject_id == profile and profile in self.directory.busy_consent
-                    and self.has_staff_role(profile))
-        return (block.organization_id is not None
-                and self.staff_in_scope(profile, scope, block.organization_id, block.subject_id))
+        return bool(self.block_presentations(profile, scope, block))

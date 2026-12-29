@@ -29,3 +29,4 @@ class BookingEvent:
     status: EventStatus = EventStatus.CONFIRMED
     sequence: int = 0
     reminders: tuple[int, ...] = (1440, 120)
+    color: str | None = None  # optional authorized presentation metadata

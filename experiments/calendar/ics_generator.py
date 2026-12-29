@@ -51,6 +51,8 @@ def _event(event: BookingEvent, uid: str, now: datetime, minimal: bool) -> list[
              f"SEQUENCE:{event.sequence}", f"STATUS:{event.status.value}",
              f"SUMMARY:{_text(summary)}"]
     if not minimal:
+        if event.color is not None:
+            lines.append("X-TIMEPOLIS-COLOR:" + event.color.upper())
         if event.address and event.address.strip():
             lines.append("LOCATION:" + _text(event.address))
         detail = [f"{label}: {value}" for label, value in (

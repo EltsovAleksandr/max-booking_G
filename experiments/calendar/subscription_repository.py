@@ -5,14 +5,16 @@ Grant mutation and booking publication are exclusively trusted source operations
 """
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 from threading import RLock
 from typing import Protocol
 from uuid import UUID
 
-from .calendar_scopes import CalendarScope, ScopeKind, TimeBlock
+from .calendar_management import (ActorKind, CreationNotice, LimitState, ManagementAction,
+                                  ManagementAudit, MutationReceipt, SafeValues)
+from .calendar_scopes import BlockPresentation, CalendarScope, ScopeKind, TimeBlock
 from .calendar_changes import CalendarState, Operation, OperationResult
 from .calendar_lifecycle import apply_operation
 from .calendar_subscriptions import (Subscription, SubscriptionSettings, SubscriptionStatus,
@@ -44,12 +46,13 @@ class EventGrant:
     phone_permission: bool = False
     price_kopecks: int | None = field(default=None, repr=False)
     phone: str | None = field(default=None, repr=False)
+    actual_price: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.fields, frozenset) or any(
                 not isinstance(f, DisplayField) for f in self.fields):
             raise SubscriptionError("Invalid visibility grant")
-        if type(self.is_master) is not bool or type(self.phone_permission) is not bool:
+        if any(type(flag) is not bool for flag in (self.is_master, self.phone_permission, self.actual_price)):
             raise SubscriptionError("Invalid permission flags")
         if self.price_kopecks is not None and (type(self.price_kopecks) is not int
                 or not 0 <= self.price_kopecks <= 2**63 - 1):
@@ -62,12 +65,14 @@ class FeedEntry:
     state: CalendarState = field(repr=False)
     grant: EventGrant = field(repr=False)
     busy_only: bool = False
+    staff_color: str | None = None
+    organization_color: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class FeedSnapshot:
     entries: tuple[FeedEntry, ...] = field(repr=False)
-    blocks: tuple[TimeBlock, ...] = field(default=(), repr=False)
+    blocks: tuple[TimeBlock | BlockPresentation, ...] = field(default=(), repr=False)
     # Global epoch is diagnostic. Compare the freshly authorized entries,
     # grants and blocks, independent of concurrent writes in other tenants.
     revision: int = field(default=0, compare=False)
@@ -95,7 +100,14 @@ class SubscriptionTransaction(Protocol):
     def next_id(self) -> int: ...
     def creation(self, profile_id: int, request_id: str) -> CreationReceipt | None: ...
     def insert(self, sub: Subscription, digest: bytes, request_id: str) -> None: ...
-    def save(self, sub: Subscription, *, replacement_digest: bytes | None = None) -> None: ...
+    def save(self, sub: Subscription, *, replacement_digest: bytes | None = None,
+             action: ManagementAction = ManagementAction.CONFIGURE) -> None: ...
+    def mutation(self, profile_id: int, request_id: str) -> MutationReceipt | None: ...
+    def record_mutation(self, profile_id: int, request_id: str, receipt: MutationReceipt) -> None: ...
+    def revoke_one(self, subscription_id: int, *, now: datetime, reason: str,
+                   actor_kind: ActorKind, actor_id: int | None) -> Subscription: ...
+    def revoke_all_owned(self, profile_id: int, *, now: datetime) -> tuple[int, ...]: ...
+    def record_use(self, subscription_id: int, *, now: datetime) -> None: ...
     def list_owned(self, profile_id: int) -> tuple[Subscription, ...]: ...
     def events_for(self, profile_id: int) -> tuple[FeedEntry, ...]: ...
     def validate_scope(self, profile_id: int, scope: CalendarScope) -> None: ...
@@ -124,11 +136,28 @@ class MemorySubscriptionRepository:
         self._states: dict[tuple[int, int], CalendarState] = {}
         self._grants: dict[tuple[int, int, int], EventGrant] = {}
         self._counter = 0
+        self._mutations: dict[tuple[int, str], MutationReceipt] = {}
+        self._notices: dict[str, CreationNotice] = {}
+        self._notice_delivered: set[str] = set()
+        self._management_audit: list[ManagementAudit] = []
+        self._limit = LimitState()
 
     @contextmanager
     def transaction(self) -> Iterator[SubscriptionTransaction]:
         with self._lock:
-            yield self
+            # Transactional rollback for subscription writes, receipts, token
+            # indexes, quota, audit and Outbox, even under injected write failure.
+            backup = (self._records.copy(), self._digests.copy(), self._used.copy(),
+                      self._receipts.copy(), self._counter, self._mutations.copy(),
+                      self._notices.copy(), self._notice_delivered.copy(),
+                      self._management_audit.copy(), self._limit, self._profiles.copy(), self._grants.copy())
+            try:
+                yield self
+            except BaseException:
+                (self._records, self._digests, self._used, self._receipts,
+                 self._counter, self._mutations, self._notices, self._notice_delivered,
+                 self._management_audit, self._limit, self._profiles, self._grants) = backup
+                raise
 
     def add_profile(self, profile_id: int) -> None:
         positive_id(profile_id)
@@ -139,18 +168,24 @@ class MemorySubscriptionRepository:
 
     def delete_profile(self, profile_id: int, *, now: datetime) -> None:
         positive_id(profile_id)
-        utc_datetime(now)
-        with self._lock:
+        now = utc_datetime(now)
+        with self.transaction():
             # Profile deletion is a terminal authority decision, not a
             # subscription edit. It must work even at revision exhaustion.
-            self._profiles[profile_id] = False
             for sub in self.list_owned(profile_id):
+                self.revoke_one(sub.id, now=now, reason="profile_deleted",
+                                actor_kind=ActorKind.AUTHORITY, actor_id=None)
                 record = self._records.pop(sub.id)
                 self._digests.pop(record.digest, None)
+            self._profiles[profile_id] = False
             # Retain only hash tombstones and a non-reusable profile identity;
             # erase subscription labels, settings, receipts and grants.
             self._receipts = {k: v for k, v in self._receipts.items() if k[0] != profile_id}
             self._grants = {k: v for k, v in self._grants.items() if k[0] != profile_id}
+            self._mutations = {k: v for k, v in self._mutations.items() if k[0] != profile_id}
+            removed = {key for key, notice in self._notices.items() if notice.recipient_id == profile_id}
+            self._notices = {key: v for key, v in self._notices.items() if key not in removed}
+            self._notice_delivered.difference_update(removed)
 
     def apply_booking(self, operation: Operation, *, now: datetime,
                       namespace: UUID) -> OperationResult:
@@ -201,7 +236,11 @@ class MemorySubscriptionRepository:
         return self._receipts.get((profile_id, request_id))
 
     def insert(self, sub: Subscription, digest: bytes, request_id: str) -> None:
+        positive_id(sub.revision)
         self.validate_scope(sub.profile_id, sub.scope)
+        if sum(s.status is not SubscriptionStatus.REVOKED for s in
+               self.list_owned(sub.profile_id)) >= self._limit.value:
+            raise SubscriptionError("Subscription limit reached")
         if (sub.id != self.next_id() or self.digest_used(digest)
                 or self.creation(sub.profile_id, request_id) is not None):
             raise RevisionConflict("Subscription insert conflict")
@@ -211,23 +250,39 @@ class MemorySubscriptionRepository:
         self._receipts[(sub.profile_id, request_id)] = CreationReceipt(
             sub.id, sub.name, sub.settings, sub.scope)
         self._counter = sub.id
+        self._add_creation_notice(sub)
+        self._log_change(ManagementAction.CREATE, actor_kind=ActorKind.PROFILE,
+                         actor_id=sub.profile_id, object_id=sub.id, now=sub.created_at,
+                         after=self._safe_subscription(sub))
 
-    def save(self, sub: Subscription, *, replacement_digest: bytes | None = None) -> None:
+    def save(self, sub: Subscription, *, replacement_digest: bytes | None = None,
+             action: ManagementAction = ManagementAction.CONFIGURE) -> None:
+        positive_id(sub.revision)
         old = self._records.get(sub.id)
         if (old is None or old.subscription.profile_id != sub.profile_id
                 or old.subscription.scope != sub.scope
                 or old.subscription.revision + 1 != sub.revision
                 or old.subscription.status is SubscriptionStatus.REVOKED):
             raise RevisionConflict("Subscription update conflict")
+        if old.subscription.status is SubscriptionStatus.ACCESS_DISABLED and (
+                sub.status is not SubscriptionStatus.ACCESS_DISABLED and replacement_digest is None):
+            raise AccessDenied("Calendar unavailable")
+        if sub.status is SubscriptionStatus.ACTIVE:
+            self.validate_scope(sub.profile_id, sub.scope)
         if replacement_digest is not None and self.digest_used(replacement_digest):
             raise RevisionConflict("Link allocation conflict")
         digest = old.digest if replacement_digest is None else replacement_digest
-        if replacement_digest is not None or sub.status is SubscriptionStatus.REVOKED:
+        if replacement_digest is not None or sub.status in (SubscriptionStatus.REVOKED, SubscriptionStatus.ACCESS_DISABLED):
             self._digests.pop(old.digest, None)
-        if sub.status is not SubscriptionStatus.REVOKED:
+        if sub.status not in (SubscriptionStatus.REVOKED, SubscriptionStatus.ACCESS_DISABLED):
             self._digests[digest] = sub.id
         self._used.add(digest)
+        sub = replace(sub, last_used_at=max(
+            (v for v in (sub.last_used_at, old.subscription.last_used_at) if v is not None), default=None))
         self._records[sub.id] = StoredSubscription(sub, digest)
+        self._log_change(action, actor_kind=ActorKind.PROFILE, actor_id=sub.profile_id,
+                         object_id=sub.id, now=sub.updated_at, before=self._safe_subscription(old.subscription),
+                         after=self._safe_subscription(sub) + (("name_changed", old.subscription.name != sub.name),))
 
     def list_owned(self, profile_id: int) -> tuple[Subscription, ...]:
         return tuple(r.subscription for r in self._records.values()
@@ -249,3 +304,110 @@ class MemorySubscriptionRepository:
     def feed_snapshot(self, sub: Subscription) -> FeedSnapshot:
         self.validate_scope(sub.profile_id, sub.scope)
         return FeedSnapshot(self.events_for(sub.profile_id))
+
+    @staticmethod
+    def _safe_subscription(sub: Subscription) -> SafeValues:
+        # Never record arbitrary labels or any credential. Settings are typed.
+        settings = sub.settings
+        return (("status", sub.status.value), ("revision", sub.revision),
+                ("past_days", settings.past_days), ("future_days", settings.future_days),
+                ("detail", settings.detail.value), ("timezone", settings.timezone),
+                ("color", settings.color), ("reminder_minutes", settings.reminder_minutes),
+                ("show_reminders", settings.show_reminders), ("show_price", settings.show_price),
+                ("show_phone", settings.show_phone), ("show_staff", settings.show_staff),
+                ("show_organization", settings.show_organization), ("show_service", settings.show_service),
+                ("show_address", settings.show_address), ("show_description", settings.show_description))
+
+    def _log_change(self, action: ManagementAction, *, actor_kind: ActorKind,
+                    actor_id: int | None, object_id: int | None, now: datetime,
+                    reason: str | None = None, before: SafeValues = (), after: SafeValues = (),
+                    result: str = "allowed", operation_id: str | None = None) -> None:
+        audit_id = len(self._management_audit) + 1
+        self._management_audit.append(ManagementAudit(id=audit_id,
+            operation_id=operation_id or f"calendar-audit:{audit_id}", actor_kind=actor_kind,
+            actor_id=actor_id, object_id=object_id, action=action, at=utc_datetime(now),
+            reason=reason, before=before, after=after, result=result))
+
+    def management_audit_entries(self) -> tuple[ManagementAudit, ...]:
+        """Trusted audit reader; not an end-user endpoint."""
+        with self._lock:
+            return tuple(self._management_audit)
+
+    def _add_creation_notice(self, sub: Subscription) -> None:
+        notice_id = f"calendar-subscription-created:{sub.id}"
+        if notice_id in self._notices:
+            raise RevisionConflict("Duplicate notification")
+        self._notices[notice_id] = CreationNotice(id=notice_id,
+            idempotency_key=f"subscription:{sub.id}:created", recipient_id=sub.profile_id,
+            subscription_id=sub.id, created_at=sub.created_at)
+
+    def pending_notifications(self) -> tuple[CreationNotice, ...]:
+        """Trusted outbox consumer. A repeated read returns the same IDs."""
+        with self._lock:
+            return tuple(v for key, v in self._notices.items() if key not in self._notice_delivered)
+
+    def acknowledge_notification(self, notice_id: str) -> None:
+        """Trusted delivered-event acknowledgement; idempotent, no real I/O."""
+        with self._lock:
+            if notice_id not in self._notices:
+                raise AccessDenied("Notification unavailable")
+            self._notice_delivered.add(notice_id)
+
+    def mutation(self, profile_id: int, request_id: str) -> MutationReceipt | None:
+        return self._mutations.get((profile_id, request_id))
+
+    def record_mutation(self, profile_id: int, request_id: str, receipt: MutationReceipt) -> None:
+        if self.mutation(profile_id, request_id) is not None or self.creation(profile_id, request_id) is not None:
+            raise RevisionConflict("Operation ID already used")
+        self._mutations[(profile_id, request_id)] = receipt
+
+    def limit_state(self) -> LimitState:
+        with self._lock:
+            return self._limit
+
+    def _retire(self, subscription_id: int, *, now: datetime, reason: str,
+                actor_kind: ActorKind, actor_id: int | None,
+                status: SubscriptionStatus) -> Subscription:
+        old = self._records[subscription_id]
+        sub = old.subscription
+        if sub.status is SubscriptionStatus.REVOKED or sub.status is status:
+            return sub
+        # Security revocation must still work at revision exhaustion and
+        # cannot be undone by stale changes, even with a saturated revision.
+        new = replace(sub, status=status, disabled_reason=reason,
+                      updated_at=max(utc_datetime(now), sub.updated_at),
+                      revision=min(2**63 - 1, sub.revision + 1))
+        self._digests.pop(old.digest, None)
+        self._records[sub.id] = StoredSubscription(new, old.digest)
+        self._log_change(ManagementAction.REVOKE if status is SubscriptionStatus.REVOKED
+                         else ManagementAction.ACCESS_LOST, actor_kind=actor_kind,
+                         actor_id=actor_id, object_id=sub.id, now=now, reason=reason,
+                         before=self._safe_subscription(sub), after=self._safe_subscription(new))
+        return new
+
+    def revoke_one(self, subscription_id: int, *, now: datetime, reason: str,
+                   actor_kind: ActorKind, actor_id: int | None) -> Subscription:
+        return self._retire(subscription_id, now=now, reason=reason, actor_kind=actor_kind,
+                            actor_id=actor_id, status=SubscriptionStatus.REVOKED)
+
+    def revoke_all_owned(self, profile_id: int, *, now: datetime) -> tuple[int, ...]:
+        if not self.profile_active(profile_id):
+            raise AccessDenied("Calendar unavailable")
+        affected = tuple(s.id for s in self.list_owned(profile_id) if s.status is not SubscriptionStatus.REVOKED)
+        for sid in affected:
+            self.revoke_one(sid, now=now, reason="user_revoke_all",
+                            actor_kind=ActorKind.PROFILE, actor_id=profile_id)
+        self._log_change(ManagementAction.REVOKE_ALL, actor_kind=ActorKind.PROFILE,
+                         actor_id=profile_id, object_id=profile_id, now=now,
+                         after=(("affected", affected),))
+        return affected
+
+    def record_use(self, subscription_id: int, *, now: datetime) -> None:
+        record = self._records[subscription_id]
+        current = record.subscription.last_used_at
+        at = utc_datetime(now)
+        if record.subscription.status is not SubscriptionStatus.ACTIVE:
+            raise AccessDenied("Calendar unavailable")
+        if current is None or at > current:
+            self._records[subscription_id] = StoredSubscription(
+                replace(record.subscription, last_used_at=at), record.digest)
