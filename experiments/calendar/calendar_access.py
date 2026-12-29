@@ -173,6 +173,13 @@ class AccessPolicy:
         self.orgs = {o.id: o for o in directory.organizations}
         self.staff = {(s.organization_id, s.id): s for s in directory.staff}
         self.members = {(m.organization_id, m.profile_id): m for m in directory.memberships}
+        # Directory validates uniqueness of an active staff assignment for
+        # (organization, profile). Membership is still checked live.
+        self._active_staff = {(s.organization_id, s.profile_id): s.id
+                              for s in directory.staff if s.active}
+        self._staff_orgs: dict[int, set[int]] = {}
+        for oid, profile in self._active_staff:
+            self._staff_orgs.setdefault(profile, set()).add(oid)
 
     def operational(self, org_id: int) -> bool:
         org = self.orgs.get(org_id)
@@ -185,11 +192,11 @@ class AccessPolicy:
     def own_staff(self, profile: int, org_id: int) -> set[int]:
         if self.member(org_id, profile) is None:
             return set()
-        return {s.id for s in self.staff.values() if s.organization_id == org_id
-                and s.profile_id == profile and s.active}
+        sid = self._active_staff.get((org_id, profile))
+        return {sid} if sid is not None else set()
 
     def has_staff_role(self, profile: int) -> bool:
-        return any(self.own_staff(profile, oid) for oid in self.orgs)
+        return any(self.own_staff(profile, oid) for oid in self._staff_orgs.get(profile, set()))
 
     def admin_staff(self, rights: AdminRights, staff: Staff) -> bool:
         return rights.schedule and (rights.all_staff or staff.id in rights.staff

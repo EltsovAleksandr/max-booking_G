@@ -13,7 +13,7 @@ from .calendar_models import BookingEvent
 from .calendar_subscriptions import Detail, SubscriptionSettings, SubscriptionStatus
 from .calendar_validation import utc_datetime, zone
 from .ics_generator import generate_calendar, make_uid, _fold, _text
-from .subscription_repository import DisplayField, FeedEntry, StoredSubscription, SubscriptionRepository, SubscriptionTransaction
+from .subscription_repository import DisplayField, FeedEntry, StoredSubscription, SubscriptionRepository, SubscriptionRead
 from .subscription_tokens import AccessDenied, SubscriptionError, token_digest
 
 
@@ -140,7 +140,7 @@ class CalendarFeed:
         self._namespace = namespace
 
     @staticmethod
-    def _active(tx: SubscriptionTransaction, digest: bytes) -> StoredSubscription:
+    def _active(tx: SubscriptionRead, digest: bytes) -> StoredSubscription:
         record = tx.find_digest(digest)
         if (record is None
                 or record.subscription.status is not SubscriptionStatus.ACTIVE
@@ -151,7 +151,7 @@ class CalendarFeed:
     def get(self, token: str, *, if_none_match: str | None = None) -> FeedResponse:
         try:
             digest = token_digest(token)
-            with self._repo.transaction() as tx:
+            with self._repo.read_transaction() as tx:
                 now = self._clock()
                 record = self._active(tx, digest)
                 sub = record.subscription
@@ -160,12 +160,14 @@ class CalendarFeed:
             # until a second consistent, live authorization check.
             body = render_feed(snapshot.entries, sub.settings, now=now,
                                namespace=self._namespace, blocks=snapshot.blocks)
-            with self._repo.transaction() as tx:
+            # Hash immutable, locally rendered bytes outside the lock. The
+            # tag is never returned or matched until live access is confirmed.
+            etag = '"' + sha256(body).hexdigest() + '"'
+            headers = _CACHE + (("Content-Type", "text/calendar; charset=utf-8"),
+                                ("ETag", etag))
+            with self._repo.usage_transaction(sub.id) as tx:
                 if self._active(tx, digest) != record or tx.feed_snapshot(sub) != snapshot:
                     raise AccessDenied("Calendar unavailable")
-                etag = '"' + sha256(body).hexdigest() + '"'
-                headers = _CACHE + (("Content-Type", "text/calendar; charset=utf-8"),
-                                    ("ETag", etag))
                 tx.record_use(sub.id, now=now)
                 if _matches_etag(if_none_match, etag):
                     return FeedResponse(304, headers)

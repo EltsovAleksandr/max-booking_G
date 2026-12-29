@@ -92,10 +92,20 @@ class CreationReceipt:
     scope: CalendarScope = CalendarScope()
 
 
-class SubscriptionTransaction(Protocol):
+class SubscriptionRead(Protocol):
+    """Lock-consistent read view; callers must not mutate through it."""
     def profile_active(self, profile_id: int) -> bool: ...
     def get(self, subscription_id: int) -> StoredSubscription | None: ...
     def find_digest(self, digest: bytes) -> StoredSubscription | None: ...
+    def list_owned(self, profile_id: int) -> tuple[Subscription, ...]: ...
+    def feed_snapshot(self, sub: Subscription) -> FeedSnapshot: ...
+
+
+class SubscriptionUsage(SubscriptionRead, Protocol):
+    def record_use(self, subscription_id: int, *, now: datetime) -> None: ...
+
+
+class SubscriptionTransaction(SubscriptionUsage, Protocol):
     def digest_used(self, digest: bytes) -> bool: ...
     def next_id(self) -> int: ...
     def creation(self, profile_id: int, request_id: str) -> CreationReceipt | None: ...
@@ -115,6 +125,8 @@ class SubscriptionTransaction(Protocol):
 
 
 class SubscriptionRepository(Protocol):
+    def read_transaction(self) -> AbstractContextManager[SubscriptionRead]: ...
+    def usage_transaction(self, subscription_id: int) -> AbstractContextManager[SubscriptionUsage]: ...
     def transaction(self) -> AbstractContextManager[SubscriptionTransaction]: ...
 
 
@@ -159,6 +171,29 @@ class MemorySubscriptionRepository:
                  self._counter, self._mutations, self._notices, self._notice_delivered,
                  self._management_audit, self._limit, self._profiles, self._grants,
                  self._states) = backup
+                raise
+
+    @contextmanager
+    def read_transaction(self) -> Iterator[SubscriptionRead]:
+        """Coherent read only: no rollback copies, same lock and authority."""
+        with self._lock:
+            yield self
+
+    @contextmanager
+    def usage_transaction(self, subscription_id: int) -> Iterator[SubscriptionUsage]:
+        """Final feed check plus a single-row activity write.
+
+        The caller may only write last_used_at for this subscription. A failed
+        activity write restores that row; surrounding full transactions still
+        roll back all changes (including reentrant reads).
+        """
+        with self._lock:
+            old = self._records.get(subscription_id)
+            try:
+                yield self
+            except BaseException:
+                if old is not None:
+                    self._records[subscription_id] = old
                 raise
 
     def add_profile(self, profile_id: int) -> None:

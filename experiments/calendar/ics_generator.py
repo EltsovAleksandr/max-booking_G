@@ -31,16 +31,22 @@ def _date(value: datetime) -> str:
 
 def _fold(line: str) -> bytes:
     # Each physical line is <=75 octets, including the continuation space.
+    encoded = line.encode("utf-8")
+    if len(encoded) <= 75:
+        return encoded
+    # Cut only on UTF-8 code point boundaries. A continuation starts with
+    # 10xxxxxx, so back up at most three bytes from the physical limit.
     segments: list[bytes] = []
-    part = bytearray()
-    for char in line:
-        octets = char.encode("utf-8")
-        if len(part) + len(octets) > 75:
-            segments.append(bytes(part))
-            part = bytearray(b" ")
-        part.extend(octets)
-    segments.append(bytes(part))
-    return b"\r\n".join(segments)
+    pos = 0
+    limit = 75
+    while pos < len(encoded):
+        end = min(pos + limit, len(encoded))
+        while end < len(encoded) and encoded[end] & 0xC0 == 0x80:
+            end -= 1
+        segments.append(encoded[pos:end])
+        pos = end
+        limit = 74
+    return b"\r\n ".join(segments)
 
 
 def _event(event: BookingEvent, uid: str, now: datetime, minimal: bool) -> list[str]:
@@ -83,8 +89,10 @@ def generate_calendar(events: Iterable[BookingEvent], *, now: datetime,
     utc_datetime(now)
     if type(minimal) is not bool:
         raise CalendarValidationError("minimal must be boolean")
-    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Booking Calendar//ICS Export 1//EN",
-             "CALSCALE:GREGORIAN"]
+    # Accumulate bytes rather than retaining a string and a second folded
+    # object for every logical line in a potentially large calendar.
+    body = bytearray(b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+                     b"PRODID:-//Booking Calendar//ICS Export 1//EN\r\nCALSCALE:GREGORIAN\r\n")
     seen: set[str] = set()
     for event in events:
         validate_event(event, now=now, namespace=namespace)
@@ -92,11 +100,13 @@ def generate_calendar(events: Iterable[BookingEvent], *, now: datetime,
         if uid in seen:
             raise CalendarValidationError("Duplicate calendar UID")
         seen.add(uid)
-        lines.extend(_event(event, uid, now, minimal))
+        for line in _event(event, uid, now, minimal):
+            body.extend(_fold(line))
+            body.extend(b"\r\n")
     if not seen:
         raise CalendarValidationError("Calendar must contain at least one event")
-    lines.append("END:VCALENDAR")
-    return b"\r\n".join(_fold(line) for line in lines) + b"\r\n"
+    body.extend(b"END:VCALENDAR\r\n")
+    return bytes(body)
 
 
 def generate_ics(event: BookingEvent, *, now: datetime, namespace: UUID,
