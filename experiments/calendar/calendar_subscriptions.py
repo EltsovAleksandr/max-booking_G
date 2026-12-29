@@ -7,6 +7,7 @@ import re
 import secrets
 from typing import TYPE_CHECKING
 
+from .calendar_scopes import CalendarScope, validate_color
 from .calendar_validation import utc_datetime, validate_text, validate_url, zone
 from .subscription_tokens import (AccessDenied, RevisionConflict, SecretLink,
                                   SubscriptionError, new_token, secret_link, token_digest)
@@ -40,9 +41,11 @@ class SubscriptionSettings:
     show_price: bool = False
     show_reminders: bool = False
     show_phone: bool = False
+    color: str | None = None
 
     def __post_init__(self) -> None:
         zone(self.timezone)
+        validate_color(self.color)
         for n in (self.past_days, self.future_days):
             if type(n) is not int or not 0 <= n <= 3652058:
                 raise SubscriptionError("Invalid calendar window")
@@ -52,6 +55,11 @@ class SubscriptionSettings:
                 "show_organization", "show_service", "show_staff", "show_address",
                 "show_description", "show_price", "show_reminders", "show_phone")):
             raise SubscriptionError("Expected boolean visibility setting")
+
+def default_scoped_settings(timezone: str) -> SubscriptionSettings:
+    """Approved CHANGE-040 window and reminder defaults, no wider field grant."""
+    return SubscriptionSettings(timezone=timezone, past_days=90, future_days=365,
+                                show_reminders=True)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -64,6 +72,7 @@ class Subscription:
     revision: int
     created_at: datetime
     updated_at: datetime
+    scope: CalendarScope = CalendarScope()
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,24 +157,27 @@ class SubscriptionManager:
         raise SubscriptionError("Unable to allocate unique link")
 
     def create(self, profile_id: int, *, name: str, settings: SubscriptionSettings,
-               request_id: str) -> IssuedSubscription:
+               request_id: str, scope: CalendarScope = CalendarScope()) -> IssuedSubscription:
         valid_name(name)
         valid_request_id(request_id)
         if not isinstance(settings, SubscriptionSettings):
             raise SubscriptionError("Expected subscription settings")
+        if not isinstance(scope, CalendarScope):
+            raise SubscriptionError("Expected calendar scope")
         # Request ID is scoped to authenticated profile; receipt persists without token.
         with self._repo.transaction() as tx:
             self._authorize(tx, profile_id)
+            tx.validate_scope(profile_id, scope)
             prior = tx.creation(profile_id, request_id)
             if prior is not None:
-                if (prior.name, prior.settings) != (name, settings):
+                if (prior.name, prior.settings, prior.scope) != (name, settings, scope):
                     raise RevisionConflict("Creation operation conflict")
                 return IssuedSubscription(self._owned(tx, profile_id, prior.subscription_id))
             now = self._now()
             link, digest = self._issue(tx)
             sub = Subscription(id=tx.next_id(), profile_id=profile_id, name=name,
                                settings=settings, status=SubscriptionStatus.ACTIVE,
-                               revision=1, created_at=now, updated_at=now)
+                               revision=1, created_at=now, updated_at=now, scope=scope)
             tx.insert(sub, digest, request_id)
             return IssuedSubscription(sub, link)
 

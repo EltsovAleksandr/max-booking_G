@@ -1,17 +1,19 @@
 """Pure projection and authenticated bearer feed response (no HTTP endpoint)."""
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 import re
 from uuid import UUID
 
+from .calendar_scopes import TimeBlock
+from .calendar_projection import block_uid, render_block
 from .calendar_changes import BookingStatus
 from .calendar_models import BookingEvent
 from .calendar_subscriptions import Detail, SubscriptionSettings, SubscriptionStatus
 from .calendar_validation import utc_datetime, zone
 from .ics_generator import generate_calendar, make_uid, _fold, _text
-from .subscription_repository import DisplayField, FeedEntry, SubscriptionRepository
+from .subscription_repository import DisplayField, FeedEntry, StoredSubscription, SubscriptionRepository, SubscriptionTransaction
 from .subscription_tokens import AccessDenied, SubscriptionError, token_digest
 
 
@@ -52,7 +54,7 @@ def _project(entry: FeedEntry, settings: SubscriptionSettings) -> BookingEvent:
               and entry.state.crm_status is BookingStatus.CONFIRMED else ())
     # Never reuse arbitrary summary or URL; derive summary from authorized labels.
     return replace(event, summary=(event.service or "Запись") if allowed(DisplayField.SERVICE)
-                   else "Запись",
+                   else ("Занято" if entry.busy_only else "Запись"),
                    organization=event.organization if allowed(DisplayField.ORGANIZATION) else None,
                    service=event.service if allowed(DisplayField.SERVICE) else None,
                    staff=event.staff if allowed(DisplayField.STAFF) else None,
@@ -61,7 +63,7 @@ def _project(entry: FeedEntry, settings: SubscriptionSettings) -> BookingEvent:
 
 
 def render_feed(entries: Iterable[FeedEntry], settings: SubscriptionSettings, *,
-                now: datetime, namespace: UUID) -> bytes:
+                now: datetime, namespace: UUID, blocks: Iterable[TimeBlock] = ()) -> bytes:
     current = utc_datetime(now)
     timezone = zone(settings.timezone)
     local_day = current.astimezone(timezone).date().toordinal()
@@ -87,12 +89,25 @@ def render_feed(entries: Iterable[FeedEntry], settings: SubscriptionSettings, *,
     ordered = sorted(selected.values(), key=lambda e: (
         utc_datetime(e.starts_at), e.organization_id, e.booking_id))
     metadata = _fold("X-WR-TIMEZONE:" + _text(settings.timezone)) + b"\r\n"
+    unique_blocks: dict[str, TimeBlock] = {}
+    for block in blocks:
+        uid = block_uid(block, namespace)
+        if uid in unique_blocks and unique_blocks[uid] != block:
+            raise SubscriptionError("Conflicting time blocks")
+        unique_blocks[uid] = block
+    block_body = b"".join(render_block(block, now=current, namespace=namespace)
+                          for uid, block in sorted(unique_blocks.items(),
+                              key=lambda pair: (utc_datetime(pair[1].starts_at), pair[0]))
+                          if (local_day - settings.past_days <=
+                              (utc_datetime(block.ends_at) - timedelta(microseconds=1)).astimezone(timezone).date().toordinal()
+                              and utc_datetime(block.starts_at).astimezone(timezone).date().toordinal()
+                              <= local_day + settings.future_days))
     if not ordered:
-        return _HEADER + metadata + _EMPTY_COMPONENT + b"END:VCALENDAR\r\n"
+        return _HEADER + metadata + (block_body or _EMPTY_COMPONENT) + b"END:VCALENDAR\r\n"
     # Existing serializer performs validation, UID generation, folding, UTC
     # conversion and alarm filtering. Keep its standalone contract unchanged.
     body = generate_calendar(ordered, now=current, namespace=namespace)
-    return body.replace(b"CALSCALE:GREGORIAN\r\n", b"CALSCALE:GREGORIAN\r\n" + metadata, 1)
+    return body.replace(b"CALSCALE:GREGORIAN\r\n", b"CALSCALE:GREGORIAN\r\n" + metadata, 1).removesuffix(b"END:VCALENDAR\r\n") + block_body + b"END:VCALENDAR\r\n"
 
 
 def _matches_etag(value: str | None, etag: str) -> bool:
@@ -116,20 +131,30 @@ class CalendarFeed:
         self._clock = clock
         self._namespace = namespace
 
+    @staticmethod
+    def _active(tx: SubscriptionTransaction, digest: bytes) -> StoredSubscription:
+        record = tx.find_digest(digest)
+        if (record is None
+                or record.subscription.status is not SubscriptionStatus.ACTIVE
+                or not tx.profile_active(record.subscription.profile_id)):
+            raise AccessDenied("Calendar unavailable")
+        return record
+
     def get(self, token: str, *, if_none_match: str | None = None) -> FeedResponse:
         try:
             digest = token_digest(token)
-            # Hold a consistent snapshot including current profile, token,
-            # settings, grants and events until the response is constructed.
             with self._repo.transaction() as tx:
-                record = tx.find_digest(digest)
-                if (record is None
-                        or record.subscription.status is not SubscriptionStatus.ACTIVE
-                        or not tx.profile_active(record.subscription.profile_id)):
-                    raise AccessDenied("Calendar unavailable")
+                now = self._clock()
+                record = self._active(tx, digest)
                 sub = record.subscription
-                body = render_feed(tx.events_for(sub.profile_id), sub.settings,
-                                   now=self._clock(), namespace=self._namespace)
+                snapshot = tx.feed_snapshot(sub)
+            # Render outside the repository lock. No response bytes escape
+            # until a second consistent, live authorization check.
+            body = render_feed(snapshot.entries, sub.settings, now=now,
+                               namespace=self._namespace, blocks=snapshot.blocks)
+            with self._repo.transaction() as tx:
+                if self._active(tx, digest) != record or tx.feed_snapshot(sub) != snapshot:
+                    raise AccessDenied("Calendar unavailable")
                 etag = '"' + sha256(body).hexdigest() + '"'
                 headers = _CACHE + (("Content-Type", "text/calendar; charset=utf-8"),
                                     ("ETag", etag))

@@ -12,6 +12,7 @@ from threading import RLock
 from typing import Protocol
 from uuid import UUID
 
+from .calendar_scopes import CalendarScope, ScopeKind, TimeBlock
 from .calendar_changes import CalendarState, Operation, OperationResult
 from .calendar_lifecycle import apply_operation
 from .calendar_subscriptions import (Subscription, SubscriptionSettings, SubscriptionStatus,
@@ -60,6 +61,14 @@ class EventGrant:
 class FeedEntry:
     state: CalendarState = field(repr=False)
     grant: EventGrant = field(repr=False)
+    busy_only: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FeedSnapshot:
+    entries: tuple[FeedEntry, ...] = field(repr=False)
+    blocks: tuple[TimeBlock, ...] = field(default=(), repr=False)
+    revision: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +82,7 @@ class CreationReceipt:
     subscription_id: int
     name: str = field(repr=False)
     settings: SubscriptionSettings
+    scope: CalendarScope = CalendarScope()
 
 
 class SubscriptionTransaction(Protocol):
@@ -86,6 +96,8 @@ class SubscriptionTransaction(Protocol):
     def save(self, sub: Subscription, *, replacement_digest: bytes | None = None) -> None: ...
     def list_owned(self, profile_id: int) -> tuple[Subscription, ...]: ...
     def events_for(self, profile_id: int) -> tuple[FeedEntry, ...]: ...
+    def validate_scope(self, profile_id: int, scope: CalendarScope) -> None: ...
+    def feed_snapshot(self, sub: Subscription) -> FeedSnapshot: ...
 
 
 class SubscriptionRepository(Protocol):
@@ -187,6 +199,7 @@ class MemorySubscriptionRepository:
         return self._receipts.get((profile_id, request_id))
 
     def insert(self, sub: Subscription, digest: bytes, request_id: str) -> None:
+        self.validate_scope(sub.profile_id, sub.scope)
         if (sub.id != self.next_id() or self.digest_used(digest)
                 or self.creation(sub.profile_id, request_id) is not None):
             raise RevisionConflict("Subscription insert conflict")
@@ -194,12 +207,13 @@ class MemorySubscriptionRepository:
         self._digests[digest] = sub.id
         self._used.add(digest)
         self._receipts[(sub.profile_id, request_id)] = CreationReceipt(
-            sub.id, sub.name, sub.settings)
+            sub.id, sub.name, sub.settings, sub.scope)
         self._counter = sub.id
 
     def save(self, sub: Subscription, *, replacement_digest: bytes | None = None) -> None:
         old = self._records.get(sub.id)
         if (old is None or old.subscription.profile_id != sub.profile_id
+                or old.subscription.scope != sub.scope
                 or old.subscription.revision + 1 != sub.revision
                 or old.subscription.status is SubscriptionStatus.REVOKED):
             raise RevisionConflict("Subscription update conflict")
@@ -223,3 +237,13 @@ class MemorySubscriptionRepository:
         return tuple(FeedEntry(self._states[(org, booking)], grant)
                      for (profile, org, booking), grant in self._grants.items()
                      if profile == profile_id)
+
+    def validate_scope(self, profile_id: int, scope: CalendarScope) -> None:
+        # Legacy fixture repository accepts only its original personal mode.
+        # It is NOT a role authorization implementation.
+        if not self.profile_active(profile_id) or scope.kind is not ScopeKind.PERSONAL_BOOKINGS:
+            raise AccessDenied("Calendar unavailable")
+
+    def feed_snapshot(self, sub: Subscription) -> FeedSnapshot:
+        self.validate_scope(sub.profile_id, sub.scope)
+        return FeedSnapshot(self.events_for(sub.profile_id))
