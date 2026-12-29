@@ -317,6 +317,14 @@ class AccessPolicy:
                             block: TimeBlock) -> tuple[BlockPresentation, ...]:
         self.check_scope(profile, scope)
         management = scope.authority in (Authority.ADMIN, Authority.OWNER)
+        fields = frozenset(DisplayField)
+        if scope.authority is Authority.ADMIN or scope.kind is ScopeKind.STAFF_SELF:
+            member = self.member(block.organization_id or next(iter(scope.organizations)), profile)
+            if member is None:
+                return ()
+            fields = member.admin.fields if management else member.staff_fields
+        show_staff = DisplayField.STAFF in fields
+        show_org = DisplayField.ORGANIZATION in fields
         if block.kind is BlockKind.PERSONAL_BUSY:
             if (scope.kind in (ScopeKind.PERSONAL_BUSY, ScopeKind.STAFF_SELF)
                     and block.subject_id == profile and profile in self.directory.busy_consent
@@ -324,9 +332,10 @@ class AccessPolicy:
                 return (BlockPresentation(block=block),)
             if not management:
                 return ()
-            return tuple(BlockPresentation(block=block, staff_name=staff.display_name,
-                         staff_color=staff.color, organization_color=self.orgs[staff.organization_id].color,
-                         shared_identity=(staff.organization_id, staff.id), describe_kind=True)
+            return tuple(BlockPresentation(block=block, staff_name=staff.display_name if show_staff else None,
+                         staff_color=staff.color if show_staff else None,
+                         organization_color=self.orgs[staff.organization_id].color if show_org else None,
+                         shared_identity=(staff.organization_id, staff.id), describe_kind=show_staff)
                          for key in self.directory.busy_shares
                          if self.share_valid(key) and (staff := self.staff[key]).profile_id == block.subject_id
                          and self.ordinary_staff_allowed(profile, scope, *key))
@@ -334,9 +343,10 @@ class AccessPolicy:
                 profile, scope, block.organization_id, block.subject_id):
             return ()
         staff = self.staff[(block.organization_id, block.subject_id)]
-        return (BlockPresentation(block=block, staff_name=staff.display_name if management else None,
-                    staff_color=staff.color, organization_color=self.orgs[block.organization_id].color,
-                    describe_kind=management),)
+        return (BlockPresentation(block=block, staff_name=staff.display_name if management and show_staff else None,
+                    staff_color=staff.color if show_staff else None,
+                    organization_color=self.orgs[block.organization_id].color if show_org else None,
+                    describe_kind=management and show_staff),)
 
     def block_allowed(self, profile: int, scope: CalendarScope, block: TimeBlock) -> bool:
         return bool(self.block_presentations(profile, scope, block))

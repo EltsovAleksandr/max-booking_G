@@ -150,13 +150,15 @@ class MemorySubscriptionRepository:
             backup = (self._records.copy(), self._digests.copy(), self._used.copy(),
                       self._receipts.copy(), self._counter, self._mutations.copy(),
                       self._notices.copy(), self._notice_delivered.copy(),
-                      self._management_audit.copy(), self._limit, self._profiles.copy(), self._grants.copy())
+                      self._management_audit.copy(), self._limit, self._profiles.copy(), self._grants.copy(),
+                      self._states.copy())
             try:
                 yield self
             except BaseException:
                 (self._records, self._digests, self._used, self._receipts,
                  self._counter, self._mutations, self._notices, self._notice_delivered,
-                 self._management_audit, self._limit, self._profiles, self._grants) = backup
+                 self._management_audit, self._limit, self._profiles, self._grants,
+                 self._states) = backup
                 raise
 
     def add_profile(self, profile_id: int) -> None:

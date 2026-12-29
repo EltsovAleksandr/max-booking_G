@@ -95,6 +95,10 @@ def render_feed(entries: Iterable[FeedEntry], settings: SubscriptionSettings, *,
     unique_blocks: dict[str, BlockPresentation] = {}
     for raw in blocks:
         block = raw if isinstance(raw, BlockPresentation) else BlockPresentation(block=raw)
+        if settings.detail is not Detail.SELECTED or not settings.show_staff:
+            block = replace(block, staff_name=None, staff_color=None, describe_kind=False)
+        if settings.detail is not Detail.SELECTED or not settings.show_organization:
+            block = replace(block, organization_color=None)
         uid = block_uid(block, namespace)
         if uid in unique_blocks and unique_blocks[uid] != block:
             raise SubscriptionError("Conflicting time blocks")

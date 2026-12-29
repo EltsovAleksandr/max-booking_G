@@ -685,3 +685,57 @@ class ManagementTests(unittest.TestCase):
         e=Calendar.from_ical(r.body).walk("VEVENT")[0]
         self.assertEqual(int(e["SEQUENCE"]),original.event.sequence)
         self.assertEqual(len(e.walk("VALARM")),1)
+
+    def test_hidden_block_identity_and_colors(self):
+        s = self.set_sharing_test_owner()
+        self.consent(True)
+        self.directory_update(organizations=tuple(
+            replace(o, color="#112233") if o.id == 2 else o for o in self.d.organizations))
+        for settings in (default_scoped_settings("UTC"),
+                         replace(FULL, show_staff=False, show_organization=False)):
+            self.manager.configure(2, s.subscription.id, expected_revision=self.owned(s).revision,
+                                   settings=settings)
+            events = self.events(s)
+            self.assertEqual(len(events), 2)
+            for event in events:
+                self.assertNotIn("Мастер Тест", str(event["SUMMARY"]))
+                self.assertNotIn("X-TIMEPOLIS-COLOR", event)
+
+    def test_admin_without_staff_fields_receives_only_busy(self):
+        self.directory_update(staff=tuple(
+            replace(st, display_name="Hidden", color="#123456")
+            if st.organization_id == 3 else st for st in self.d.staff))
+        self.put_blocks(self.block(org=3))
+        s = self.issue(self.scope(ScopeKind.STAFF_SELECTED, 3, staff=O, authority=Authority.ADMIN))
+        event, = self.events(s)
+        self.assertEqual(str(event["SUMMARY"]), "Занято")
+        self.assertNotIn("X-TIMEPOLIS-COLOR", event)
+
+    def test_outer_rollback_cancels_busy_consent(self):
+        s = self.set_sharing_test_owner()
+        before = self.repo.epoch
+        with self.assertRaises(RuntimeError), self.repo.transaction():
+            self.consent(True)
+            raise RuntimeError("abort outer transaction")
+        self.assertEqual(len(self.events(s)), 1)
+        self.assertEqual(self.repo.epoch, before)
+
+    def test_outer_rollback_cancels_booking_and_blocks(self):
+        s = self.issue(self.scope(ScopeKind.ORGANIZATION, 4))
+        with self.assertRaises(RuntimeError), self.repo.transaction():
+            self.publish(4)
+            self.put_blocks(self.block(org=4))
+            raise RuntimeError("abort outer transaction")
+        self.assertEqual(self.events(s), [])
+
+    def test_failed_admin_audit_never_records_success(self):
+        original = self.repo._log_change
+        def fail_success(action, **kw):
+            if kw.get("result") == "allowed":
+                raise RuntimeError("audit failure")
+            original(action, **kw)
+        with patch.object(self.repo, "_log_change", side_effect=fail_success), self.assertRaises(RuntimeError):
+            self.repo.read_administrative(self.ctx(), self.scope(ScopeKind.ORGANIZATION, 4),
+                                          settings=FULL, clock=self.clock, namespace=NAMESPACE)
+        self.assertEqual([a.result for a in self.repo.audit_entries()], ["error"])
+        self.assertEqual([a.result for a in self.repo.management_audit_entries()], ["error"])

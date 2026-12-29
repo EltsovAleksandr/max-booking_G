@@ -2,7 +2,8 @@
 
 No live authorization, I/O, persistence or real administrative endpoint.
 """
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
@@ -17,7 +18,7 @@ from .calendar_scopes import Authority, BlockPresentation, CalendarScope, ScopeK
 from .calendar_subscriptions import Subscription, SubscriptionSettings, SubscriptionStatus, valid_request_id
 from .calendar_validation import utc_datetime
 from .subscription_repository import (DisplayField, EventGrant, FeedEntry, FeedSnapshot,
-                                      MemorySubscriptionRepository)
+                                      MemorySubscriptionRepository, SubscriptionTransaction)
 from .subscription_tokens import AccessDenied, RevisionConflict, SubscriptionError
 
 
@@ -65,6 +66,20 @@ class ScopedMemoryRepository(MemorySubscriptionRepository):
         self._blocks: tuple[TimeBlock, ...] = ()
         self._epoch = 0
         self._audit: list[AuditEntry] = []
+
+    @contextmanager
+    def transaction(self) -> Iterator[SubscriptionTransaction]:
+        # Include role and consent projections in the same nested rollback
+        # boundary as subscriptions, credentials, notices and receipts.
+        with super().transaction() as tx:
+            audit_size = len(self._audit)
+            backup = (self._directory, self._access.copy(), self._blocks, self._epoch)
+            try:
+                yield tx
+            except BaseException:
+                del self._audit[audit_size:]
+                self._directory, self._access, self._blocks, self._epoch = backup
+                raise
 
     @property
     def epoch(self) -> int:
@@ -371,7 +386,7 @@ class ScopedMemoryRepository(MemorySubscriptionRepository):
                 snapshot = self._administrative_snapshot(context, scope)
             body = render_feed(snapshot.entries, settings, now=now,
                                namespace=namespace, blocks=snapshot.blocks)
-            with self._lock:
+            with self.transaction():
                 if self._administrative_snapshot(context, scope) != snapshot:
                     raise AccessDenied("Calendar unavailable")
                 self._audit.append(AuditEntry(context=context, scope=scope, at=now,
@@ -384,7 +399,7 @@ class ScopedMemoryRepository(MemorySubscriptionRepository):
             raise
         finally:
             if result != "allowed":
-                with self._lock:
+                with self.transaction():
                     self._audit.append(AuditEntry(context=context, scope=scope, at=now,
                         operation="read", result=result))
                     self._audit_admin_read(context, scope, now, result)
