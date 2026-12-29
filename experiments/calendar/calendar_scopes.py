@@ -54,6 +54,8 @@ class CalendarScope:
         ids(self.staff)
         if not isinstance(self.kind, ScopeKind):
             raise SubscriptionError("Invalid scope")
+        if self.authority is not None and not isinstance(self.authority, Authority):
+            raise SubscriptionError("Invalid calendar authority")
         if self.department is not None:
             identity(self.department)
         if self.kind in (ScopeKind.PERSONAL_BOOKINGS, ScopeKind.PERSONAL_BUSY):
@@ -111,9 +113,12 @@ class TimeBlock:
             raise SubscriptionError("Work block requires organization")
         else:
             identity(self.organization_id)
-        if utc_datetime(self.ends_at, precise=True) <= utc_datetime(self.starts_at, precise=True):
+        # Compare absolute instants even in a repeated local hour (PEP 495).
+        for name in ("starts_at", "ends_at", "created_at", "updated_at"):
+            object.__setattr__(self, name, utc_datetime(getattr(self, name), precise=True))
+        if self.ends_at <= self.starts_at:
             raise SubscriptionError("Invalid block interval")
-        if utc_datetime(self.created_at, precise=True) > utc_datetime(self.updated_at, precise=True):
+        if self.created_at > self.updated_at:
             raise SubscriptionError("Invalid block timestamps")
         if type(self.sequence) is not int or not 0 <= self.sequence <= 2**31 - 1:
             raise SubscriptionError("Invalid block sequence")

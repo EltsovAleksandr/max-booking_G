@@ -371,6 +371,35 @@ class AccessTests(unittest.TestCase):
                     settings=FULL,clock=self.clock,namespace=NAMESPACE)
         self.assertEqual(self.repo.audit_entries()[-1].result,"denied")
 
+    def test_unrelated_write_during_render(self):
+        self.publish(4)
+        sub = self.issue(self.scope(ScopeKind.ORGANIZATION, 4))
+        original = self.read(sub)
+        for bid, tag, status in ((2, None, 200), (3, dict(original.headers)["ETag"], 304)):
+            def other_org(*args, **kwargs):
+                self.publish(1, bid=bid, client=2)
+                return render_feed(*args, **kwargs)
+            with patch("experiments.calendar.calendar_feed.render_feed", side_effect=other_org):
+                response = self.read(sub, tag)
+            self.assertEqual(response.status, status)
+            self.assertEqual(response.body, original.body if status == 200 else b"")
+
+    def test_repeated_hour_requires_new_sequence(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        start = datetime(2027, 10, 31, 2, 10, tzinfo=ZoneInfo("Europe/Berlin"))
+        end = start + timedelta(minutes=20)
+        block = replace(self.block(), starts_at=start, ends_at=end)
+        self.put_blocks(block)
+        later = replace(block, starts_at=start.replace(fold=1), ends_at=end.replace(fold=1))
+        with self.assertRaises(RevisionConflict):
+            self.put_blocks(later)
+        self.put_blocks(replace(later, sequence=1))
+
+    def test_false_authority_rejected(self):
+        with self.assertRaises(SubscriptionError):
+            CalendarScope(authority=False)
+
     def test_race_revoke_during_serialization(self):
         self.publish(4)
         s=self.issue(self.scope(ScopeKind.ORGANIZATION,4))

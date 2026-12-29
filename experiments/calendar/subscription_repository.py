@@ -68,7 +68,9 @@ class FeedEntry:
 class FeedSnapshot:
     entries: tuple[FeedEntry, ...] = field(repr=False)
     blocks: tuple[TimeBlock, ...] = field(default=(), repr=False)
-    revision: int = 0
+    # Global epoch is diagnostic. Compare the freshly authorized entries,
+    # grants and blocks, independent of concurrent writes in other tenants.
+    revision: int = field(default=0, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
