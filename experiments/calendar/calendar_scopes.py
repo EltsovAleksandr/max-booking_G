@@ -1,10 +1,10 @@
 """Immutable subscription scope and neutral time-block DTOs (no CRM roles)."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 import re
 
-from .calendar_validation import utc_datetime
+from .calendar_validation import utc_datetime, validate_text
 from .subscription_tokens import SubscriptionError
 
 
@@ -122,3 +122,36 @@ class TimeBlock:
             raise SubscriptionError("Invalid block timestamps")
         if type(self.sequence) is not int or not 0 <= self.sequence <= 2**31 - 1:
             raise SubscriptionError("Invalid block sequence")
+
+
+def resolve_color(subscription: str | None, staff: str | None,
+                  organization: str | None, system: str | None = None) -> str | None:
+    """System None delegates default color to the calendar client."""
+    for color in (subscription, staff, organization, system):
+        validate_color(color)
+    return next((color.upper() for color in (subscription, staff, organization, system)
+                 if color is not None), None)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class BlockPresentation:
+    """Authorized block-only projection; no external event payload."""
+    block: TimeBlock
+    staff_name: str | None = field(default=None, repr=False)
+    staff_color: str | None = None
+    organization_color: str | None = None
+    shared_identity: tuple[int, int] | None = None
+    describe_kind: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.block, TimeBlock) or type(self.describe_kind) is not bool:
+            raise SubscriptionError("Invalid block projection")
+        validate_text(self.staff_name)
+        validate_color(self.staff_color)
+        validate_color(self.organization_color)
+        if self.shared_identity is not None:
+            if (self.block.kind is not BlockKind.PERSONAL_BUSY or not isinstance(self.shared_identity, tuple)
+                    or len(self.shared_identity) != 2):
+                raise SubscriptionError("Invalid shared busy projection")
+            identity(self.shared_identity[0])
+            identity(self.shared_identity[1])

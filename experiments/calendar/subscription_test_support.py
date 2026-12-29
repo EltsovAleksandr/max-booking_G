@@ -11,7 +11,7 @@ from .subscription_repository import DisplayField, EventGrant, MemorySubscriptio
 NOW = datetime(2027, 1, 10, 10, tzinfo=timezone.utc)
 NAMESPACE = UUID("00000000-0000-4000-8000-000000000001")
 BASE_URL = "https://calendar.example.org/subscriptions"
-SETTINGS = SubscriptionSettings(timezone="UTC", past_days=30, future_days=30)
+SETTINGS = SubscriptionSettings(timezone="UTC", past_days=30, future_days=30, show_reminders=False)
 FULL = replace(SETTINGS, detail=Detail.SELECTED, show_organization=True,
                show_service=True, show_staff=True, show_address=True,
                show_description=True, show_price=True, show_reminders=True, show_phone=True)

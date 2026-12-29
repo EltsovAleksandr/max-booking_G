@@ -350,7 +350,7 @@ class TestICS(TestCase):
     def test_allowlist_model(self):
         self.assertEqual({f.name for f in fields(BookingEvent)},
                          {"organization_id","booking_id","summary","starts_at","ends_at","timezone","created_at",
-                          "updated_at","organization","staff","service","address","description","url","status","sequence","reminders"})
+                          "updated_at","organization","staff","service","address","description","url","status","sequence","reminders","color"})
     def test_reject_arbitrary_database_object(self):
         with self.assertRaises(CalendarValidationError):
             self.data({"client_phone":"+70000000000","token":"secret"})

@@ -72,10 +72,10 @@ def synthetic_state(org, status):
 class ScopeMatrixTests(unittest.TestCase):
     def test_independent_matrix(self):
         allowed = {
-          "none": {0}, "master": {0, 1, 11}, "admin_one": {0, 2},
-          "admin_dept": {0, 2, 5}, "admin_all": {0, 2, 3, 4, 5, 6},
+          "none": {0}, "master": {0, 1, 11}, "admin_one": {0, 2, 4},
+          "admin_dept": {0, 2, 4, 5}, "admin_all": {0, 2, 3, 4, 5, 6},
           "admin_no_schedule": {0}, "owner": {0, 7, 8, 9, 10},
-          "mixed": {0, 1, 2, 7, 8, 9, 10, 11}, "platform": {0},
+          "mixed": {0, 1, 2, 4, 7, 8, 9, 10, 11}, "platform": {0},
         }
         staff_selection = {1:{1}, 2:{1}, 3:{2}, 4:{1,2}, 5:{1},
                            6:{1,2}, 7:{1}, 8:{1,2}, 9:{1}, 10:{1,2}}
@@ -102,9 +102,11 @@ class ScopeMatrixTests(unittest.TestCase):
                     expected_event = own and (org == 2 or status in (
                         OrganizationStatus.ACTIVE, OrganizationStatus.SUSPENDED)
                         or status is OrganizationStatus.ARCHIVED and visit is not BookingStatus.CONFIRMED
-                        or status is OrganizationStatus.DELETED and visit is BookingStatus.COMPLETED)
+                        or status is OrganizationStatus.DELETED and visit is not BookingStatus.CONFIRMED)
                 else:
                     expected_event = org == 1 and sid in staff_selection.get(index, set())
+                    if index == 4 and role in ("admin_one", "admin_dept", "mixed"):
+                        expected_event = expected_event and sid == 1
                 if org == 2 and sid == 2:
                     expected_event = False  # nonexistent composite resource
                 grant = policy.booking_grant(PROFILE, scope, synthetic_state(org, visit),

@@ -80,7 +80,7 @@ class AccessTests(unittest.TestCase):
 
     def directory_update(self, **kw):
         next_dir=replace(self.d,revision=self.d.revision+1,**kw)
-        self.repo.replace_directory(next_dir,expected_revision=self.d.revision)
+        self.repo.replace_directory(next_dir,expected_revision=self.d.revision,now=self.clock.now)
         self.d=next_dir
 
     def org_status(self, org, status):
@@ -250,7 +250,7 @@ class AccessTests(unittest.TestCase):
         self.assertIn(b"TEST-PHONE",self.read(s).body)
         access=BookingAccess(organization_id=2,booking_id=1,source_revision=1,client_profile_id=2,staff_id=1,
                              approved=replace(GRANT,fields=GRANT.fields-{DisplayField.PHONE}))
-        self.repo.replace_booking_access(access,expected_epoch=self.repo.epoch)
+        self.repo.replace_booking_access(access,expected_epoch=self.repo.epoch,now=self.clock.now)
         self.assertNotIn(b"TEST-PHONE",self.read(s).body)
 
     def test_phone_opt_out(self):
@@ -325,7 +325,8 @@ class AccessTests(unittest.TestCase):
         self.org_status(4,OrganizationStatus.ARCHIVED)
         self.assertEqual(self.read(s,"*").status,404)
         self.org_status(4,OrganizationStatus.ACTIVE)
-        self.assertEqual(self.labels(s),{"ORG4-BOOK1"})
+        self.assertEqual(self.read(s,"*").status,404)
+        self.assertEqual(self.labels(self.issue(self.scope(ScopeKind.ORGANIZATION,4))),{"ORG4-BOOK1"})
 
     def test_client_completed_survives_deleted_org(self):
         self.publish(1)
@@ -452,7 +453,7 @@ class AccessTests(unittest.TestCase):
         prior=self.d
         self.member_update(4,owner=False)
         with self.assertRaises(RevisionConflict):
-            self.repo.replace_directory(prior,expected_revision=prior.revision)
+            self.repo.replace_directory(prior,expected_revision=prior.revision,now=self.clock.now)
 
     def test_color_does_not_change_permissions(self):
         self.publish(4)
@@ -555,7 +556,7 @@ class AccessTests(unittest.TestCase):
         self.member_update(2,phone_permission=False)
         with self.assertRaises(RevisionConflict):
             self.repo.replace_booking_access(BookingAccess(organization_id=2,booking_id=1,
-                source_revision=1,client_profile_id=2,staff_id=1,approved=GRANT),expected_epoch=old)
+                source_revision=1,client_profile_id=2,staff_id=1,approved=GRANT),expected_epoch=old,now=self.clock.now)
 
     def test_admin_panel_race_revocation(self):
         self.publish(4)
