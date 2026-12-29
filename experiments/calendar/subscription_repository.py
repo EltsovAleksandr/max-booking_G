@@ -1,0 +1,225 @@
+"""Trusted adapter boundary and transactional in-memory test repository.
+
+Management uses the authenticated principal, not a caller-chosen profile.
+Grant mutation and booking publication are exclusively trusted source operations.
+"""
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import StrEnum
+from threading import RLock
+from typing import Protocol
+from uuid import UUID
+
+from .calendar_changes import CalendarState, Operation, OperationResult
+from .calendar_lifecycle import apply_operation
+from .calendar_subscriptions import (Subscription, SubscriptionSettings, SubscriptionStatus,
+                                     positive_id)
+from .calendar_validation import utc_datetime, validate_text
+from .subscription_tokens import AccessDenied, RevisionConflict, SubscriptionError
+
+
+class DisplayField(StrEnum):
+    ORGANIZATION = "organization"
+    SERVICE = "service"
+    STAFF = "staff"
+    ADDRESS = "address"
+    DESCRIPTION = "description"
+    PRICE = "price"
+    REMINDERS = "reminders"
+    PHONE = "phone"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EventGrant:
+    """Live, per-booking authorization projection, not a complete role model.
+
+    Supplemental fields must already be approved for this recipient by the
+    source. A master relationship AND explicit phone permission are mandatory.
+    """
+    fields: frozenset[DisplayField] = frozenset()
+    is_master: bool = False
+    phone_permission: bool = False
+    price_kopecks: int | None = field(default=None, repr=False)
+    phone: str | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.fields, frozenset) or any(
+                not isinstance(f, DisplayField) for f in self.fields):
+            raise SubscriptionError("Invalid visibility grant")
+        if type(self.is_master) is not bool or type(self.phone_permission) is not bool:
+            raise SubscriptionError("Invalid permission flags")
+        if self.price_kopecks is not None and (type(self.price_kopecks) is not int
+                or not 0 <= self.price_kopecks <= 2**63 - 1):
+            raise SubscriptionError("Invalid approved price")
+        validate_text(self.phone)
+
+
+@dataclass(frozen=True, slots=True)
+class FeedEntry:
+    state: CalendarState = field(repr=False)
+    grant: EventGrant = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class StoredSubscription:
+    subscription: Subscription
+    digest: bytes = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class CreationReceipt:
+    subscription_id: int
+    name: str = field(repr=False)
+    settings: SubscriptionSettings
+
+
+class SubscriptionTransaction(Protocol):
+    def profile_active(self, profile_id: int) -> bool: ...
+    def get(self, subscription_id: int) -> StoredSubscription | None: ...
+    def find_digest(self, digest: bytes) -> StoredSubscription | None: ...
+    def digest_used(self, digest: bytes) -> bool: ...
+    def next_id(self) -> int: ...
+    def creation(self, profile_id: int, request_id: str) -> CreationReceipt | None: ...
+    def insert(self, sub: Subscription, digest: bytes, request_id: str) -> None: ...
+    def save(self, sub: Subscription, *, replacement_digest: bytes | None = None) -> None: ...
+    def list_owned(self, profile_id: int) -> tuple[Subscription, ...]: ...
+    def events_for(self, profile_id: int) -> tuple[FeedEntry, ...]: ...
+
+
+class SubscriptionRepository(Protocol):
+    def transaction(self) -> AbstractContextManager[SubscriptionTransaction]: ...
+
+
+class MemorySubscriptionRepository:
+    """One process. All public read/write workflows hold the same RLock.
+
+    Transaction interface requires atomic commit/rollback in a future durable
+    adapter. Each memory write validates first then performs one logical change.
+    No real database or user authentication is implemented.
+    """
+
+    def __init__(self) -> None:
+        self._lock = RLock()
+        self._profiles: dict[int, bool] = {}
+        self._records: dict[int, StoredSubscription] = {}
+        self._digests: dict[bytes, int] = {}
+        self._used: set[bytes] = set()
+        self._receipts: dict[tuple[int, str], CreationReceipt] = {}
+        self._states: dict[tuple[int, int], CalendarState] = {}
+        self._grants: dict[tuple[int, int, int], EventGrant] = {}
+        self._counter = 0
+
+    @contextmanager
+    def transaction(self) -> Iterator[SubscriptionTransaction]:
+        with self._lock:
+            yield self
+
+    def add_profile(self, profile_id: int) -> None:
+        positive_id(profile_id)
+        with self._lock:
+            if profile_id in self._profiles and not self._profiles[profile_id]:
+                raise AccessDenied("Calendar unavailable")
+            self._profiles[profile_id] = True
+
+    def delete_profile(self, profile_id: int, *, now: datetime) -> None:
+        positive_id(profile_id)
+        utc_datetime(now)
+        with self._lock:
+            # Profile deletion is a terminal authority decision, not a
+            # subscription edit. It must work even at revision exhaustion.
+            self._profiles[profile_id] = False
+            for sub in self.list_owned(profile_id):
+                record = self._records.pop(sub.id)
+                self._digests.pop(record.digest, None)
+            # Retain only hash tombstones and a non-reusable profile identity;
+            # erase subscription labels, settings, receipts and grants.
+            self._receipts = {k: v for k, v in self._receipts.items() if k[0] != profile_id}
+            self._grants = {k: v for k, v in self._grants.items() if k[0] != profile_id}
+
+    def apply_booking(self, operation: Operation, *, now: datetime,
+                      namespace: UUID) -> OperationResult:
+        with self._lock:
+            key = (operation.organization_id, operation.booking_id)
+            result = apply_operation(self._states.get(key), operation, now=now,
+                                     namespace=namespace)
+            self._states[key] = result.state
+            return result
+
+    def grant(self, profile_id: int, organization_id: int, booking_id: int,
+              grant: EventGrant | None) -> None:
+        """Replace current permission; None immediately removes the event."""
+        for value in (profile_id, organization_id, booking_id):
+            positive_id(value)
+        with self._lock:
+            if not self.profile_active(profile_id):
+                raise AccessDenied("Calendar unavailable")
+            if (organization_id, booking_id) not in self._states:
+                raise AccessDenied("Calendar unavailable")
+            key = (profile_id, organization_id, booking_id)
+            if grant is None:
+                self._grants.pop(key, None)
+            elif isinstance(grant, EventGrant):
+                self._grants[key] = grant
+            else:
+                raise SubscriptionError("Expected event grant")
+
+    # These methods are accessed only inside transaction() by services.
+    def profile_active(self, profile_id: int) -> bool:
+        return self._profiles.get(profile_id, False)
+
+    def get(self, subscription_id: int) -> StoredSubscription | None:
+        return self._records.get(subscription_id)
+
+    def find_digest(self, digest: bytes) -> StoredSubscription | None:
+        sub_id = self._digests.get(digest)
+        return self._records.get(sub_id) if sub_id is not None else None
+
+    def digest_used(self, digest: bytes) -> bool:
+        return digest in self._used
+
+    def next_id(self) -> int:
+        positive_id(self._counter + 1)
+        return self._counter + 1
+
+    def creation(self, profile_id: int, request_id: str) -> CreationReceipt | None:
+        return self._receipts.get((profile_id, request_id))
+
+    def insert(self, sub: Subscription, digest: bytes, request_id: str) -> None:
+        if (sub.id != self.next_id() or self.digest_used(digest)
+                or self.creation(sub.profile_id, request_id) is not None):
+            raise RevisionConflict("Subscription insert conflict")
+        self._records[sub.id] = StoredSubscription(sub, digest)
+        self._digests[digest] = sub.id
+        self._used.add(digest)
+        self._receipts[(sub.profile_id, request_id)] = CreationReceipt(
+            sub.id, sub.name, sub.settings)
+        self._counter = sub.id
+
+    def save(self, sub: Subscription, *, replacement_digest: bytes | None = None) -> None:
+        old = self._records.get(sub.id)
+        if (old is None or old.subscription.profile_id != sub.profile_id
+                or old.subscription.revision + 1 != sub.revision
+                or old.subscription.status is SubscriptionStatus.REVOKED):
+            raise RevisionConflict("Subscription update conflict")
+        if replacement_digest is not None and self.digest_used(replacement_digest):
+            raise RevisionConflict("Link allocation conflict")
+        digest = old.digest if replacement_digest is None else replacement_digest
+        if replacement_digest is not None or sub.status is SubscriptionStatus.REVOKED:
+            self._digests.pop(old.digest, None)
+        if sub.status is not SubscriptionStatus.REVOKED:
+            self._digests[digest] = sub.id
+        self._used.add(digest)
+        self._records[sub.id] = StoredSubscription(sub, digest)
+
+    def list_owned(self, profile_id: int) -> tuple[Subscription, ...]:
+        return tuple(r.subscription for r in self._records.values()
+                     if r.subscription.profile_id == profile_id)
+
+    def events_for(self, profile_id: int) -> tuple[FeedEntry, ...]:
+        if not self.profile_active(profile_id):
+            raise AccessDenied("Calendar unavailable")
+        return tuple(FeedEntry(self._states[(org, booking)], grant)
+                     for (profile, org, booking), grant in self._grants.items()
+                     if profile == profile_id)
