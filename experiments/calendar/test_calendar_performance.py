@@ -229,3 +229,28 @@ class PerformanceTests(unittest.TestCase):
             line="".join(rng.choice("aЖ汉🐈;é") for _ in range(rng.randrange(0,350)))
             self.assertEqual(_fold(line),old(line))
             self.assertTrue(all(len(x)<=75 for x in _fold(line).split(b"\r\n")))
+
+    def test_rotation_during_etag_hashing_denies_old_link_without_usage(self):
+        from hashlib import sha256
+        self.publish(2)
+        sub = self.issue(self.scope(ScopeKind.STAFF_SELF, 2))
+        entered, release = Event(), Event()
+
+        def delayed_hash(body):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("ETag calculation timed out")
+            return sha256(body)
+
+        with patch("experiments.calendar.calendar_feed.sha256", side_effect=delayed_hash), ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(self.read, sub, "*")
+            try:
+                self.assertTrue(entered.wait(5))
+                replacement = self.rotate(sub)
+            finally:
+                release.set()
+            response = pending.result(timeout=5)
+        self.assertEqual((response.status, response.body), (404, b""))
+        self.assertNotIn("ETag", dict(response.headers))
+        self.assertIsNone(self.owned(replacement).last_used_at)
+        self.assertEqual(self.read(replacement).status, 200)
