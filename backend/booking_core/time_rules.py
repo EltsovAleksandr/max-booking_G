@@ -1,4 +1,5 @@
 """Pure local-calendar rules. All booking comparisons use absolute UTC."""
+
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, time, timedelta
@@ -13,7 +14,11 @@ ONE_MINUTE = timedelta(minutes=1)
 
 
 def zone(value: str) -> ZoneInfo:
-    if not isinstance(value, str) or (value != "UTC" and "/" not in value):
+    if (
+        not isinstance(value, str)
+        or value.startswith(("/", ".", "posix/", "right/"))
+        or (value != "UTC" and "/" not in value)
+    ):
         raise ValueError("IANA timezone required")
     try:
         return ZoneInfo(value)
@@ -22,7 +27,11 @@ def zone(value: str) -> ZoneInfo:
 
 
 def utc(value: datetime) -> datetime:
-    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+    if (
+        not isinstance(value, datetime)
+        or value.tzinfo is None
+        or value.utcoffset() is None
+    ):
         raise ValueError("Timestamp must include UTC offset")
     return value.astimezone(UTC)
 
@@ -53,12 +62,24 @@ def unite(intervals: list[Interval]) -> list[Interval]:
     return result
 
 
-def working_intervals(day: date, tz: ZoneInfo, weekly: list[Minutes],
-                      exceptions: list[tuple[str, int | None, int | None]]) -> list[Interval]:
+def working_intervals(
+    day: date,
+    tz: ZoneInfo,
+    weekly: list[Minutes],
+    exceptions: list[tuple[str, int | None, int | None]],
+) -> list[Interval]:
     if any(kind == "closed" for kind, _, _ in exceptions):
         return []
-    replacements = [(a, b) for kind, a, b in exceptions if kind == "replace" and a is not None and b is not None]
-    blocks = [(a, b) for kind, a, b in exceptions if kind == "block" and a is not None and b is not None]
+    replacements = [
+        (a, b)
+        for kind, a, b in exceptions
+        if kind == "replace" and a is not None and b is not None
+    ]
+    blocks = [
+        (a, b)
+        for kind, a, b in exceptions
+        if kind == "block" and a is not None and b is not None
+    ]
     minutes = set()
     for a, b in replacements or weekly:
         minutes.update(range(*minute_bounds(a, b)))
@@ -66,33 +87,51 @@ def working_intervals(day: date, tz: ZoneInfo, weekly: list[Minutes],
         minutes.difference_update(range(*minute_bounds(a, b)))
     # Map each valid local minute to absolute minutes, skipping gaps and
     # representing both folds. Merge in UTC, not by naive wall-clock comparison.
-    spans = [(instant, instant + ONE_MINUTE) for minute in sorted(minutes)
-             for instant in local_instants(day, minute, tz)]
+    spans = [
+        (instant, instant + ONE_MINUTE)
+        for minute in sorted(minutes)
+        for instant in local_instants(day, minute, tz)
+    ]
     return unite(spans)
 
 
 def within_day(start: datetime, end: datetime, day: date, tz: ZoneInfo) -> bool:
-    # Half-open: a visit ending exactly at midnight occupies no minute of
-    # the next day. Reject any interval actually occupying another date.
-    return (start.astimezone(tz).date() == day and
-            (end - timedelta(microseconds=1)).astimezone(tz).date() == day)
+    # Preserve the already-audited ICS rule: both boundaries must have
+    # the same local date. Half-open applies to *overlap*, not this policy.
+    return start.astimezone(tz).date() == day and end.astimezone(tz).date() == day
 
 
 def eligible(start: datetime, now: datetime, tz: ZoneInfo) -> bool:
     start, now = utc(start), utc(now)
     local = start.astimezone(tz)
-    return (local.second == 0 and local.microsecond == 0 and local.minute % STEP == 0
-            and start >= now + MIN_LEAD and local.date() <= now.astimezone(tz).date() + timedelta(days=HORIZON_DAYS))
+    return (
+        local.second == 0
+        and local.microsecond == 0
+        and local.minute % STEP == 0
+        and start >= now + MIN_LEAD
+        and local.date() <= now.astimezone(tz).date() + timedelta(days=HORIZON_DAYS)
+    )
 
 
-def covers(working: list[Interval], start: datetime, end: datetime, tz: ZoneInfo) -> bool:
+def covers(
+    working: list[Interval], start: datetime, end: datetime, tz: ZoneInfo
+) -> bool:
     start, end = utc(start), utc(end)
-    return end > start and within_day(start, end, start.astimezone(tz).date(), tz) and any(
-        a <= start and end <= b for a, b in working)
+    return (
+        end > start
+        and within_day(start, end, start.astimezone(tz).date(), tz)
+        and any(a <= start and end <= b for a, b in working)
+    )
 
 
-def free_starts(day: date, tz: ZoneInfo, now: datetime, duration: int,
-                working: list[Interval], busy: list[Interval]) -> list[datetime]:
+def free_starts(
+    day: date,
+    tz: ZoneInfo,
+    now: datetime,
+    duration: int,
+    working: list[Interval],
+    busy: list[Interval],
+) -> list[datetime]:
     if type(duration) is not int or duration <= 0 or duration > 1500:
         # Even a 25-hour DST day cannot hold longer visits without midnight.
         return []
@@ -100,7 +139,10 @@ def free_starts(day: date, tz: ZoneInfo, now: datetime, duration: int,
     for minute in range(0, 1440, STEP):
         for start in local_instants(day, minute, tz):
             end = start + timedelta(minutes=duration)
-            if eligible(start, now, tz) and covers(working, start, end, tz) and not any(
-                    utc(a) < end and start < utc(b) for a, b in busy):
+            if (
+                eligible(start, now, tz)
+                and covers(working, start, end, tz)
+                and not any(utc(a) < end and start < utc(b) for a, b in busy)
+            ):
                 result.append(start)
     return sorted(result)

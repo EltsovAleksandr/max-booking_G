@@ -4,18 +4,27 @@ Every write locks the organization before reading its mutable domain data.
 That conservative ordering also serializes permission and schedule updates.
 PostgreSQL EXCLUDE is the independent backstop against overlapping bookings.
 """
+
 from __future__ import annotations
 
 import hashlib
 import json
 from contextlib import contextmanager
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Iterator
-from sqlalchemy import and_, delete, insert, select, update
+from sqlalchemy import and_, delete, exists, insert, or_, select, update
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 from . import schema as m
-from .time_rules import covers, eligible, free_starts, minute_bounds, utc, working_intervals, zone
+from .time_rules import (
+    covers,
+    eligible,
+    free_starts,
+    minute_bounds,
+    utc,
+    working_intervals,
+    zone,
+)
 
 
 class CoreError(Exception):
@@ -30,7 +39,7 @@ def require(condition: bool, code: str = "invalid_input", status: int = 422) -> 
 
 
 def nonblank(value: str) -> str:
-    require(isinstance(value, str) and bool(value.strip()))
+    require(isinstance(value, str) and bool(value.strip()) and "\x00" not in value)
     return value.strip()
 
 
@@ -58,23 +67,40 @@ def rows(conn: Connection, statement) -> list[dict[str, Any]]:
 
 
 def ident(conn: Connection, table, **values) -> int:
-    return conn.execute(insert(table).values(**values).returning(table.c.id)).scalar_one()
+    return conn.execute(
+        insert(table).values(**values).returning(table.c.id)
+    ).scalar_one()
 
 
 def safe_booking(b: dict[str, Any]) -> dict[str, Any]:
     # No contact details in operation history, audit or notification intent.
-    return {"id": b["id"], "organization_id": b["organization_id"], "staff_id": b["staff_id"],
-            "service_id": b["service_id"], "status": b["status"], "version": b["version"],
-            "starts_at": instant(b["starts_at"]).isoformat(), "ends_at": instant(b["ends_at"]).isoformat()}
+    return {
+        "id": b["id"],
+        "organization_id": b["organization_id"],
+        "staff_id": b["staff_id"],
+        "service_id": b["service_id"],
+        "status": b["status"],
+        "version": b["version"],
+        "starts_at": instant(b["starts_at"]).isoformat(),
+        "ends_at": instant(b["ends_at"]).isoformat(),
+    }
 
 
 def public_booking(b: dict[str, Any]) -> dict[str, Any]:
-    return {**safe_booking(b), "client_name": b["client_name"], "service_price_kopecks": b["service_price_kopecks"],
-            "service_duration_minutes": b["service_duration_minutes"]}
+    return {
+        **safe_booking(b),
+        "client_name": b["client_name"],
+        "service_price_kopecks": b["service_price_kopecks"],
+        "service_duration_minutes": b["service_duration_minutes"],
+    }
 
 
 def fingerprint(payload: dict[str, Any]) -> str:
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps(
+            payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode()
+    ).hexdigest()
 
 
 class BookingCore:
@@ -97,17 +123,35 @@ class BookingCore:
 
     def _actor(self, c, actor):
         require(type(actor) is int and actor > 0, "unauthenticated", 401)
-        p = row(c, select(m.profiles).where(m.profiles.c.id == actor).with_for_update(read=True))
+        p = row(
+            c,
+            select(m.profiles)
+            .where(m.profiles.c.id == actor)
+            .with_for_update(read=True),
+        )
         require(bool(p and p["is_active"]), "unauthenticated", 401)
 
     def _org(self, c, org, *, write=False, active=True):
-        o = row(c, select(m.organizations).where(m.organizations.c.id == org).with_for_update(read=not write))
+        o = row(
+            c,
+            select(m.organizations)
+            .where(m.organizations.c.id == org)
+            .with_for_update(read=not write),
+        )
         require(bool(o and (o["is_active"] or not active)), "not_found", 404)
         return o
 
     def _owner(self, c, actor, org):
-        return bool(row(c, select(m.owners).where(m.owners.c.organization_id == org,
-                     m.owners.c.profile_id == actor, m.owners.c.is_active)))
+        return bool(
+            row(
+                c,
+                select(m.owners).where(
+                    m.owners.c.organization_id == org,
+                    m.owners.c.profile_id == actor,
+                    m.owners.c.is_active,
+                ),
+            )
+        )
 
     def _manage(self, c, actor, org):
         self._actor(c, actor)
@@ -116,31 +160,67 @@ class BookingCore:
         return o
 
     def _staff(self, c, org, staff_id, active=True):
-        s = row(c, select(m.staff).where(m.staff.c.organization_id == org, m.staff.c.id == staff_id))
+        s = row(
+            c,
+            select(m.staff).where(
+                m.staff.c.organization_id == org, m.staff.c.id == staff_id
+            ),
+        )
         require(bool(s and (s["is_active"] or not active)), "not_found", 404)
         return s
 
     def _service(self, c, org, service_id):
-        svc = row(c, select(m.services).where(m.services.c.organization_id == org,
-                     m.services.c.id == service_id, m.services.c.is_active))
+        svc = row(
+            c,
+            select(m.services).where(
+                m.services.c.organization_id == org,
+                m.services.c.id == service_id,
+                m.services.c.is_active,
+            ),
+        )
         require(svc is not None, "not_found", 404)
         return svc
 
     def _assignment(self, c, org, staff_id, service_id):
         self._staff(c, org, staff_id)
         svc = self._service(c, org, service_id)
-        require(bool(row(c, select(m.assignments).where(m.assignments.c.organization_id == org,
-                     m.assignments.c.staff_id == staff_id, m.assignments.c.service_id == service_id,
-                     m.assignments.c.is_active))), "not_found", 404)
+        require(
+            bool(
+                row(
+                    c,
+                    select(m.assignments).where(
+                        m.assignments.c.organization_id == org,
+                        m.assignments.c.staff_id == staff_id,
+                        m.assignments.c.service_id == service_id,
+                        m.assignments.c.is_active,
+                    ),
+                )
+            ),
+            "not_found",
+            404,
+        )
         return svc
 
     def _audit(self, c, org, actor, action, object_id, values, now):
-        c.execute(insert(m.audit).values(organization_id=org, actor_profile_id=actor, action=action,
-                  object_id=object_id, safe_values=values, created_at=now))
+        c.execute(
+            insert(m.audit).values(
+                organization_id=org,
+                actor_profile_id=actor,
+                action=action,
+                object_id=object_id,
+                safe_values=values,
+                created_at=now,
+            )
+        )
 
     def _bump_schedule(self, c, org, now):
-        c.execute(update(m.org_settings).where(m.org_settings.c.organization_id == org).values(
-            schedule_version=m.org_settings.c.schedule_version + 1, updated_at=now))
+        c.execute(
+            update(m.org_settings)
+            .where(m.org_settings.c.organization_id == org)
+            .values(
+                schedule_version=m.org_settings.c.schedule_version + 1, updated_at=now
+            )
+        )
 
     def create_organization(self, actor: int, name: str, tz: str, now: datetime) -> int:
         now = instant(now)
@@ -148,364 +228,1078 @@ class BookingCore:
         name = nonblank(name)
         with self.transaction() as c:
             self._actor(c, actor)
-            org = ident(c, m.organizations, name=name, timezone=tz, created_at=now, updated_at=now)
-            c.execute(insert(m.owners).values(organization_id=org, profile_id=actor, is_primary=True,
-                                             created_at=now, updated_at=now))
+            org = ident(
+                c,
+                m.organizations,
+                name=name,
+                timezone=tz,
+                created_at=now,
+                updated_at=now,
+            )
+            c.execute(
+                insert(m.owners).values(
+                    organization_id=org,
+                    profile_id=actor,
+                    is_primary=True,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
             for table in (m.org_settings, m.notification_settings):
-                c.execute(insert(table).values(organization_id=org, created_at=now, updated_at=now))
+                c.execute(
+                    insert(table).values(
+                        organization_id=org, created_at=now, updated_at=now
+                    )
+                )
             self._audit(c, org, actor, "organization.created", org, {}, now)
             return org
 
     def create_staff(self, actor, org, name, now, profile_id=None):
-        now=instant(now)
+        now = instant(now)
         with self.transaction() as c:
             self._manage(c, actor, org)
             if profile_id is not None:
                 # The profile must have been established by a trusted server adapter.
-                require(bool(row(c, select(m.profiles).where(m.profiles.c.id == profile_id,
-                            m.profiles.c.is_active))), "not_found", 404)
-            staff_id=ident(c, m.staff, organization_id=org, display_name=nonblank(name),
-                           profile_id=profile_id, created_at=now, updated_at=now)
+                require(
+                    bool(
+                        row(
+                            c,
+                            select(m.profiles).where(
+                                m.profiles.c.id == profile_id, m.profiles.c.is_active
+                            ),
+                        )
+                    ),
+                    "not_found",
+                    404,
+                )
+            staff_id = ident(
+                c,
+                m.staff,
+                organization_id=org,
+                display_name=nonblank(name),
+                profile_id=profile_id,
+                created_at=now,
+                updated_at=now,
+            )
             self._audit(c, org, actor, "staff.created", staff_id, {}, now)
             return staff_id
 
     def create_service(self, actor, org, name, duration, price, now):
-        now=instant(now)
-        require(type(duration) is int and 0 < duration < 2**31 and type(price) is int and 0 <= price < 2**63)
+        now = instant(now)
+        require(
+            type(duration) is int
+            and 0 < duration < 2**31
+            and type(price) is int
+            and 0 <= price < 2**63
+        )
         with self.transaction() as c:
             self._manage(c, actor, org)
-            service_id=ident(c, m.services, organization_id=org, name=nonblank(name),
-                             duration_minutes=duration, price_kopecks=price, created_at=now, updated_at=now)
+            service_id = ident(
+                c,
+                m.services,
+                organization_id=org,
+                name=nonblank(name),
+                duration_minutes=duration,
+                price_kopecks=price,
+                created_at=now,
+                updated_at=now,
+            )
             self._audit(c, org, actor, "service.created", service_id, {}, now)
             return service_id
 
+    def edit_service(
+        self, actor, org, service_id, name, duration, price, is_active, now
+    ):
+        now = instant(now)
+        require(
+            type(duration) is int
+            and 0 < duration < 2**31
+            and type(price) is int
+            and 0 <= price < 2**63
+            and type(is_active) is bool
+        )
+        with self.transaction() as c:
+            self._manage(c, actor, org)
+            old = row(
+                c,
+                select(m.services).where(
+                    m.services.c.organization_id == org, m.services.c.id == service_id
+                ),
+            )
+            require(old is not None, "not_found", 404)
+            c.execute(
+                update(m.services)
+                .where(m.services.c.id == service_id)
+                .values(
+                    name=nonblank(name),
+                    duration_minutes=duration,
+                    price_kopecks=price,
+                    is_active=is_active,
+                    updated_at=now,
+                )
+            )
+            self._bump_schedule(c, org, now)
+            self._audit(
+                c,
+                org,
+                actor,
+                "service.edited",
+                service_id,
+                {"is_active": is_active},
+                now,
+            )
+
+    def edit_staff(self, actor, org, staff_id, name, is_active, now):
+        now = instant(now)
+        require(type(is_active) is bool)
+        with self.transaction() as c:
+            self._manage(c, actor, org)
+            old = self._staff(c, org, staff_id, active=False)
+            if old["is_active"] and not is_active:
+                future = c.execute(
+                    select(m.bookings.c.id)
+                    .where(
+                        m.bookings.c.organization_id == org,
+                        m.bookings.c.staff_id == staff_id,
+                        m.bookings.c.status == "confirmed",
+                        m.bookings.c.ends_at > now,
+                    )
+                    .limit(1)
+                ).first()
+                require(future is None, "future_bookings_staff", 409)
+                if old["profile_id"] is not None:
+                    # Deactivation closes working membership; reactivation of the staff
+                    # card never silently restores the member's authority.
+                    c.execute(
+                        update(m.employees)
+                        .where(
+                            m.employees.c.organization_id == org,
+                            m.employees.c.profile_id == old["profile_id"],
+                        )
+                        .values(is_active=False, updated_at=now)
+                    )
+            c.execute(
+                update(m.staff)
+                .where(m.staff.c.id == staff_id)
+                .values(
+                    display_name=nonblank(name), is_active=is_active, updated_at=now
+                )
+            )
+            self._bump_schedule(c, org, now)
+            self._audit(
+                c, org, actor, "staff.edited", staff_id, {"is_active": is_active}, now
+            )
+
+    def set_organization_active(self, actor, org, is_active, now):
+        now = instant(now)
+        require(type(is_active) is bool)
+        with self.transaction() as c:
+            self._actor(c, actor)
+            old = self._org(c, org, write=True, active=False)
+            require(self._owner(c, actor, org), "forbidden", 403)
+            if old["is_active"] == is_active:
+                return
+            c.execute(
+                update(m.organizations)
+                .where(m.organizations.c.id == org)
+                .values(is_active=is_active, updated_at=now)
+            )
+            self._bump_schedule(c, org, now)
+            self._audit(
+                c,
+                org,
+                actor,
+                "organization.activity_changed",
+                org,
+                {"is_active": is_active},
+                now,
+            )
+
     def assign(self, actor, org, staff_id, service_id, now):
-        now=instant(now)
+        now = instant(now)
         with self.transaction() as c:
             self._manage(c, actor, org)
             self._staff(c, org, staff_id)
             self._service(c, org, service_id)
-            existing=row(c, select(m.assignments).where(m.assignments.c.organization_id == org,
-                     m.assignments.c.staff_id == staff_id, m.assignments.c.service_id == service_id))
+            existing = row(
+                c,
+                select(m.assignments).where(
+                    m.assignments.c.organization_id == org,
+                    m.assignments.c.staff_id == staff_id,
+                    m.assignments.c.service_id == service_id,
+                ),
+            )
             if existing and existing["is_active"]:
                 return
             if existing:
-                c.execute(update(m.assignments).where(m.assignments.c.organization_id == org,
-                    m.assignments.c.staff_id == staff_id, m.assignments.c.service_id == service_id)
-                    .values(is_active=True,updated_at=now))
+                c.execute(
+                    update(m.assignments)
+                    .where(
+                        m.assignments.c.organization_id == org,
+                        m.assignments.c.staff_id == staff_id,
+                        m.assignments.c.service_id == service_id,
+                    )
+                    .values(is_active=True, updated_at=now)
+                )
             else:
-                c.execute(insert(m.assignments).values(organization_id=org, staff_id=staff_id, service_id=service_id,
-                                                      created_at=now,updated_at=now))
-            self._audit(c, org, actor, "service.assigned", staff_id, {"service_id":service_id}, now)
+                c.execute(
+                    insert(m.assignments).values(
+                        organization_id=org,
+                        staff_id=staff_id,
+                        service_id=service_id,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            self._audit(
+                c,
+                org,
+                actor,
+                "service.assigned",
+                staff_id,
+                {"service_id": service_id},
+                now,
+            )
 
     def grant_own_schedule(self, actor, org, staff_id, now):
         """Explicit test-slice grant of own busy intervals only, not a production role editor."""
-        now=instant(now)
+        now = instant(now)
         with self.transaction() as c:
             self._manage(c, actor, org)
-            s=self._staff(c, org, staff_id)
-            profile=s["profile_id"]
+            s = self._staff(c, org, staff_id)
+            profile = s["profile_id"]
             require(profile is not None, "profile_required")
-            existing=row(c, select(m.employees).where(m.employees.c.organization_id == org, m.employees.c.profile_id == profile))
+            existing = row(
+                c,
+                select(m.employees).where(
+                    m.employees.c.organization_id == org,
+                    m.employees.c.profile_id == profile,
+                ),
+            )
             # Do not silently overwrite an existing position or restore retired access.
             require(existing is None, "existing_membership_requires_review", 409)
-            position=row(c,select(m.positions).where(m.positions.c.organization_id==org,
-                m.positions.c.name=="Мастер (тестовый доступ)",m.positions.c.is_active,m.positions.c.schedule_scope=="own"))
-            role=position["id"] if position else ident(c, m.positions, organization_id=org,
-                       name="Мастер (тестовый доступ)",schedule_scope="own",created_at=now,updated_at=now)
-            member=ident(c, m.employees, organization_id=org, profile_id=profile, position_id=role, created_at=now,updated_at=now)
-            self._audit(c, org, actor, "membership.granted", member, {"staff_id":staff_id}, now)
+            position = row(
+                c,
+                select(m.positions).where(
+                    m.positions.c.organization_id == org,
+                    m.positions.c.name == "Мастер (тестовый доступ)",
+                    m.positions.c.is_active,
+                    m.positions.c.schedule_scope == "own",
+                ),
+            )
+            role = (
+                position["id"]
+                if position
+                else ident(
+                    c,
+                    m.positions,
+                    organization_id=org,
+                    name="Мастер (тестовый доступ)",
+                    schedule_scope="own",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            member = ident(
+                c,
+                m.employees,
+                organization_id=org,
+                profile_id=profile,
+                position_id=role,
+                created_at=now,
+                updated_at=now,
+            )
+            self._audit(
+                c, org, actor, "membership.granted", member, {"staff_id": staff_id}, now
+            )
             return member
 
     def revoke_access(self, actor, org, member, now):
-        now=instant(now)
+        now = instant(now)
         with self.transaction() as c:
             self._manage(c, actor, org)
-            r=row(c, select(m.employees).where(m.employees.c.organization_id == org, m.employees.c.id == member))
-            require(r is not None,"not_found",404)
+            r = row(
+                c,
+                select(m.employees).where(
+                    m.employees.c.organization_id == org, m.employees.c.id == member
+                ),
+            )
+            require(r is not None, "not_found", 404)
             if r["is_active"]:
-                c.execute(update(m.employees).where(m.employees.c.id == member).values(is_active=False,updated_at=now))
-                self._audit(c,org,actor,"membership.revoked",member,{},now)
+                c.execute(
+                    update(m.employees)
+                    .where(m.employees.c.id == member)
+                    .values(is_active=False, updated_at=now)
+                )
+                self._audit(c, org, actor, "membership.revoked", member, {}, now)
 
-    def _working(self,c,org,staff_id,day,tz):
-        regular=rows(c,select(m.schedule).where(m.schedule.c.organization_id==org,
-              m.schedule.c.staff_id==staff_id,m.schedule.c.weekday==day.isoweekday()))
-        changes=rows(c,select(m.exceptions).where(m.exceptions.c.organization_id==org,
-              m.exceptions.c.staff_id==staff_id,m.exceptions.c.local_date==day))
-        return working_intervals(day,tz,[(r["start_minute"],r["end_minute"]) for r in regular],
-                                 [(r["kind"],r["start_minute"],r["end_minute"]) for r in changes])
+    def _working(self, c, org, staff_id, day, tz):
+        regular = rows(
+            c,
+            select(m.schedule).where(
+                m.schedule.c.organization_id == org,
+                m.schedule.c.staff_id == staff_id,
+                m.schedule.c.weekday == day.isoweekday(),
+            ),
+        )
+        changes = rows(
+            c,
+            select(m.exceptions).where(
+                m.exceptions.c.organization_id == org,
+                m.exceptions.c.staff_id == staff_id,
+                m.exceptions.c.local_date == day,
+            ),
+        )
+        return working_intervals(
+            day,
+            tz,
+            [(r["start_minute"], r["end_minute"]) for r in regular],
+            [(r["kind"], r["start_minute"], r["end_minute"]) for r in changes],
+        )
 
-    def _protect_future(self,c,org,staff_id,tz,now,day=None):
-        visits=rows(c,select(m.bookings).where(m.bookings.c.organization_id==org,m.bookings.c.staff_id==staff_id,
-            m.bookings.c.status=="confirmed",m.bookings.c.ends_at>now))
-        cache={}
+    def _protect_future(self, c, org, staff_id, tz, now, day=None):
+        visits = rows(
+            c,
+            select(m.bookings).where(
+                m.bookings.c.organization_id == org,
+                m.bookings.c.staff_id == staff_id,
+                m.bookings.c.status == "confirmed",
+                m.bookings.c.ends_at > now,
+            ),
+        )
+        cache = {}
         for b in visits:
-            d=instant(b["starts_at"]).astimezone(tz).date()
-            if day is not None and d!=day: continue
-            if d not in cache: cache[d]=self._working(c,org,staff_id,d,tz)
-            require(covers(cache[d],b["starts_at"],b["ends_at"],tz),"schedule_conflict",409)
+            d = instant(b["starts_at"]).astimezone(tz).date()
+            if day is not None and d != day:
+                continue
+            if d not in cache:
+                cache[d] = self._working(c, org, staff_id, d, tz)
+            require(
+                covers(cache[d], b["starts_at"], b["ends_at"], tz),
+                "schedule_conflict",
+                409,
+            )
 
-    def _schedule_version(self,c,org,expected=None):
-        version=c.execute(select(m.org_settings.c.schedule_version).where(m.org_settings.c.organization_id==org)).scalar_one()
+    def _schedule_version(self, c, org, expected=None):
+        version = c.execute(
+            select(m.org_settings.c.schedule_version).where(
+                m.org_settings.c.organization_id == org
+            )
+        ).scalar_one()
         if expected is not None:
-            require(type(expected)is int and expected==version,"stale_schedule",409)
+            require(
+                type(expected) is int and expected == version, "stale_schedule", 409
+            )
         return version
 
-    def get_schedule(self,actor,org,staff_id):
+    def get_schedule(self, actor, org, staff_id):
         with self.transaction() as c:
-            self._actor(c,actor); self._org(c,org); self._staff(c,org,staff_id)
-            require(self._owner(c,actor,org),"forbidden",403)
-            return {"version":self._schedule_version(c,org),"weekly":rows(c,select(
-                m.schedule.c.weekday,m.schedule.c.start_minute,m.schedule.c.end_minute).where(
-                m.schedule.c.organization_id==org,m.schedule.c.staff_id==staff_id).order_by(m.schedule.c.weekday,m.schedule.c.start_minute))}
+            self._actor(c, actor)
+            self._org(c, org)
+            self._staff(c, org, staff_id)
+            require(self._owner(c, actor, org), "forbidden", 403)
+            return {
+                "version": self._schedule_version(c, org),
+                "weekly": rows(
+                    c,
+                    select(
+                        m.schedule.c.weekday,
+                        m.schedule.c.start_minute,
+                        m.schedule.c.end_minute,
+                    )
+                    .where(
+                        m.schedule.c.organization_id == org,
+                        m.schedule.c.staff_id == staff_id,
+                    )
+                    .order_by(m.schedule.c.weekday, m.schedule.c.start_minute),
+                ),
+            }
 
-    def set_weekly(self,actor,org,staff_id,intervals,now,expected_version=None):
-        now=instant(now)
-        valid=[]
-        for weekday,a,b in intervals:
-            require(type(weekday)is int and 1<=weekday<=7)
-            try: minute_bounds(a,b)
-            except ValueError: raise CoreError(422,"invalid_interval") from None
-            valid.append((weekday,a,b))
+    def set_weekly(self, actor, org, staff_id, intervals, now, expected_version=None):
+        now = instant(now)
+        valid = []
+        for weekday, a, b in intervals:
+            require(type(weekday) is int and 1 <= weekday <= 7)
+            try:
+                minute_bounds(a, b)
+            except ValueError:
+                raise CoreError(422, "invalid_interval") from None
+            valid.append((weekday, a, b))
         with self.transaction() as c:
-            o=self._manage(c,actor,org); self._staff(c,org,staff_id)
-            self._schedule_version(c,org,expected_version)
-            c.execute(delete(m.schedule).where(m.schedule.c.organization_id==org,m.schedule.c.staff_id==staff_id))
-            for weekday,a,b in valid:
-                c.execute(insert(m.schedule).values(organization_id=org,staff_id=staff_id,weekday=weekday,
-                    start_minute=a,end_minute=b,created_at=now,updated_at=now))
-            self._protect_future(c,org,staff_id,timezone(o["timezone"]),now)
-            self._bump_schedule(c,org,now)
-            self._audit(c,org,actor,"schedule.changed",staff_id,{},now)
+            o = self._manage(c, actor, org)
+            self._staff(c, org, staff_id)
+            self._schedule_version(c, org, expected_version)
+            c.execute(
+                delete(m.schedule).where(
+                    m.schedule.c.organization_id == org,
+                    m.schedule.c.staff_id == staff_id,
+                )
+            )
+            for weekday, a, b in valid:
+                c.execute(
+                    insert(m.schedule).values(
+                        organization_id=org,
+                        staff_id=staff_id,
+                        weekday=weekday,
+                        start_minute=a,
+                        end_minute=b,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            self._protect_future(c, org, staff_id, timezone(o["timezone"]), now)
+            self._bump_schedule(c, org, now)
+            self._audit(c, org, actor, "schedule.changed", staff_id, {}, now)
 
-    def set_exceptions(self,actor,org,staff_id,day,changes,now,expected_version=None):
-        now=instant(now)
+    def get_exceptions(self, actor, org, staff_id, day):
+        with self.transaction() as c:
+            self._actor(c, actor)
+            self._org(c, org)
+            self._staff(c, org, staff_id)
+            require(self._owner(c, actor, org), "forbidden", 403)
+            return {
+                "version": self._schedule_version(c, org),
+                "changes": rows(
+                    c,
+                    select(
+                        m.exceptions.c.kind,
+                        m.exceptions.c.start_minute,
+                        m.exceptions.c.end_minute,
+                    )
+                    .where(
+                        m.exceptions.c.organization_id == org,
+                        m.exceptions.c.staff_id == staff_id,
+                        m.exceptions.c.local_date == day,
+                    )
+                    .order_by(m.exceptions.c.id),
+                ),
+            }
+
+    def set_exceptions(
+        self, actor, org, staff_id, day, changes, now, expected_version=None
+    ):
+        now = instant(now)
         require(type(day) is date)
-        require(not any(k=="closed" for k,_,_ in changes) or list(changes)==[("closed",None,None)],
-                "closed_conflict")
-        for kind,a,b in changes:
-            require(kind in {"closed","replace","block"})
-            if kind=="closed": require(a is None and b is None)
+        require(
+            not any(k == "closed" for k, _, _ in changes)
+            or list(changes) == [("closed", None, None)],
+            "closed_conflict",
+        )
+        for kind, a, b in changes:
+            require(kind in {"closed", "replace", "block"})
+            if kind == "closed":
+                require(a is None and b is None)
             else:
-                try: minute_bounds(a,b)
-                except ValueError: raise CoreError(422,"invalid_interval") from None
+                try:
+                    minute_bounds(a, b)
+                except ValueError:
+                    raise CoreError(422, "invalid_interval") from None
         with self.transaction() as c:
-            o=self._manage(c,actor,org); self._staff(c,org,staff_id)
-            self._schedule_version(c,org,expected_version)
-            c.execute(delete(m.exceptions).where(m.exceptions.c.organization_id==org,m.exceptions.c.staff_id==staff_id,
-                                                  m.exceptions.c.local_date==day))
-            for kind,a,b in changes:
-                c.execute(insert(m.exceptions).values(organization_id=org,staff_id=staff_id,local_date=day,
-                    kind=kind,start_minute=a,end_minute=b,created_at=now,updated_at=now))
-            self._protect_future(c,org,staff_id,timezone(o["timezone"]),now,day)
-            self._bump_schedule(c,org,now)
-            self._audit(c,org,actor,"schedule.exception_changed",staff_id,{"date":day.isoformat()},now)
+            o = self._manage(c, actor, org)
+            self._staff(c, org, staff_id)
+            self._schedule_version(c, org, expected_version)
+            c.execute(
+                delete(m.exceptions).where(
+                    m.exceptions.c.organization_id == org,
+                    m.exceptions.c.staff_id == staff_id,
+                    m.exceptions.c.local_date == day,
+                )
+            )
+            for kind, a, b in changes:
+                c.execute(
+                    insert(m.exceptions).values(
+                        organization_id=org,
+                        staff_id=staff_id,
+                        local_date=day,
+                        kind=kind,
+                        start_minute=a,
+                        end_minute=b,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            self._protect_future(c, org, staff_id, timezone(o["timezone"]), now, day)
+            self._bump_schedule(c, org, now)
+            self._audit(
+                c,
+                org,
+                actor,
+                "schedule.exception_changed",
+                staff_id,
+                {"date": day.isoformat()},
+                now,
+            )
 
-    def change_timezone(self,actor,org,tz,now):
-        now=instant(now); timezone(tz)
+    def change_timezone(self, actor, org, tz, now):
+        now = instant(now)
+        timezone(tz)
         with self.transaction() as c:
-            old=self._manage(c,actor,org)
-            if old["timezone"]==tz: return
-            future=c.execute(select(m.bookings.c.id).where(m.bookings.c.organization_id==org,
-               m.bookings.c.status=="confirmed",m.bookings.c.ends_at>now).limit(1)).first()
-            require(future is None,"future_bookings_timezone",409)
+            old = self._manage(c, actor, org)
+            if old["timezone"] == tz:
+                return
+            future = c.execute(
+                select(m.bookings.c.id)
+                .where(
+                    m.bookings.c.organization_id == org,
+                    m.bookings.c.status == "confirmed",
+                    m.bookings.c.ends_at > now,
+                )
+                .limit(1)
+            ).first()
+            require(future is None, "future_bookings_timezone", 409)
             # Existing local schedules need explicit review; do not silently reinterpret them.
-            for table in (m.schedule,m.exceptions):
-                require(c.execute(select(table.c.id).where(table.c.organization_id==org).limit(1)).first() is None,
-                        "schedule_timezone_review",409)
-            c.execute(update(m.organizations).where(m.organizations.c.id==org).values(timezone=tz,updated_at=now))
-            self._bump_schedule(c,org,now)
-            self._audit(c,org,actor,"organization.timezone_changed",org,{"timezone":tz},now)
+            for table in (m.schedule, m.exceptions):
+                require(
+                    c.execute(
+                        select(table.c.id)
+                        .where(table.c.organization_id == org)
+                        .limit(1)
+                    ).first()
+                    is None,
+                    "schedule_timezone_review",
+                    409,
+                )
+            c.execute(
+                update(m.organizations)
+                .where(m.organizations.c.id == org)
+                .values(timezone=tz, updated_at=now)
+            )
+            self._bump_schedule(c, org, now)
+            self._audit(
+                c,
+                org,
+                actor,
+                "organization.timezone_changed",
+                org,
+                {"timezone": tz},
+                now,
+            )
 
-    def list_organizations(self,actor,after=0,limit=50):
-        self._page(after,limit)
+    def list_organizations(self, actor, after=0, limit=50):
+        self._page(after, limit)
         with self.transaction() as c:
-            self._actor(c,actor)
-            values=rows(c,select(m.organizations.c.id,m.organizations.c.name,m.organizations.c.timezone).where(
-                m.organizations.c.is_active,m.organizations.c.id>after).order_by(m.organizations.c.id).limit(limit))
-            for o in values: o["is_owner"]=self._owner(c,actor,o["id"])
+            self._actor(c, actor)
+            values = rows(
+                c,
+                select(
+                    m.organizations.c.id,
+                    m.organizations.c.name,
+                    m.organizations.c.timezone,
+                    m.organizations.c.is_active,
+                )
+                .where(
+                    or_(
+                        m.organizations.c.is_active,
+                        exists(
+                            select(m.owners.c.organization_id).where(
+                                m.owners.c.organization_id == m.organizations.c.id,
+                                m.owners.c.profile_id == actor,
+                                m.owners.c.is_active,
+                            )
+                        ),
+                    ),
+                    m.organizations.c.id > after,
+                )
+                .order_by(m.organizations.c.id)
+                .limit(limit),
+            )
+            for o in values:
+                o["is_owner"] = self._owner(c, actor, o["id"])
             return values
 
-    def catalog(self,actor,org):
+    def catalog(self, actor, org):
         with self.transaction() as c:
-            self._actor(c,actor); self._org(c,org)
-            return {"staff": rows(c,select(m.staff.c.id,m.staff.c.display_name).where(
-                m.staff.c.organization_id==org,m.staff.c.is_active).order_by(m.staff.c.id)),
-                "services":rows(c,select(m.services.c.id,m.services.c.name,m.services.c.duration_minutes,
-                m.services.c.price_kopecks).where(m.services.c.organization_id==org,m.services.c.is_active).order_by(m.services.c.id)),
-                "assignments":rows(c,select(m.assignments.c.staff_id,m.assignments.c.service_id).join(m.staff,
-                 and_(m.staff.c.organization_id==m.assignments.c.organization_id,m.staff.c.id==m.assignments.c.staff_id))
-                 .join(m.services,and_(m.services.c.organization_id==m.assignments.c.organization_id,m.services.c.id==m.assignments.c.service_id))
-                 .where(m.assignments.c.organization_id==org,m.assignments.c.is_active,m.staff.c.is_active,m.services.c.is_active))}
+            self._actor(c, actor)
+            o = self._org(c, org, active=False)
+            require(o["is_active"] or self._owner(c, actor, org), "not_found", 404)
+            return {
+                "staff": rows(
+                    c,
+                    select(m.staff.c.id, m.staff.c.display_name)
+                    .where(m.staff.c.organization_id == org, m.staff.c.is_active)
+                    .order_by(m.staff.c.id),
+                ),
+                "services": rows(
+                    c,
+                    select(
+                        m.services.c.id,
+                        m.services.c.name,
+                        m.services.c.duration_minutes,
+                        m.services.c.price_kopecks,
+                    )
+                    .where(m.services.c.organization_id == org, m.services.c.is_active)
+                    .order_by(m.services.c.id),
+                ),
+                "assignments": rows(
+                    c,
+                    select(m.assignments.c.staff_id, m.assignments.c.service_id)
+                    .join(
+                        m.staff,
+                        and_(
+                            m.staff.c.organization_id
+                            == m.assignments.c.organization_id,
+                            m.staff.c.id == m.assignments.c.staff_id,
+                        ),
+                    )
+                    .join(
+                        m.services,
+                        and_(
+                            m.services.c.organization_id
+                            == m.assignments.c.organization_id,
+                            m.services.c.id == m.assignments.c.service_id,
+                        ),
+                    )
+                    .where(
+                        m.assignments.c.organization_id == org,
+                        m.assignments.c.is_active,
+                        m.staff.c.is_active,
+                        m.services.c.is_active,
+                    ),
+                ),
+            }
 
-    def availability(self,actor,org,staff_id,service_id,day,now):
-        now=instant(now)
-        require(type(day)is date)
+    def availability(self, actor, org, staff_id, service_id, day, now):
+        now = instant(now)
+        require(type(day) is date)
         with self.transaction() as c:
-            self._actor(c,actor); o=self._org(c,org); svc=self._assignment(c,org,staff_id,service_id)
-            tz=timezone(o["timezone"])
-            if not now.astimezone(tz).date()<=day<=now.astimezone(tz).date()+timedelta(days=30): return []
-            work=self._working(c,org,staff_id,day,tz)
-            if not work: return []
-            busy=rows(c,select(m.bookings.c.starts_at,m.bookings.c.ends_at).where(
-                m.bookings.c.organization_id==org,m.bookings.c.staff_id==staff_id,m.bookings.c.status!="cancelled",
-                m.bookings.c.starts_at<work[-1][1],m.bookings.c.ends_at>work[0][0]))
-            return free_starts(day,tz,now,svc["duration_minutes"],work,
-                               [(r["starts_at"],r["ends_at"]) for r in busy])
+            self._actor(c, actor)
+            o = self._org(c, org)
+            svc = self._assignment(c, org, staff_id, service_id)
+            tz = timezone(o["timezone"])
+            if (
+                not now.astimezone(tz).date()
+                <= day
+                <= now.astimezone(tz).date() + timedelta(days=30)
+            ):
+                return []
+            work = self._working(c, org, staff_id, day, tz)
+            if not work:
+                return []
+            busy = rows(
+                c,
+                select(m.bookings.c.starts_at, m.bookings.c.ends_at).where(
+                    m.bookings.c.organization_id == org,
+                    m.bookings.c.staff_id == staff_id,
+                    m.bookings.c.status != "cancelled",
+                    m.bookings.c.starts_at < work[-1][1],
+                    m.bookings.c.ends_at > work[0][0],
+                ),
+            )
+            return free_starts(
+                day,
+                tz,
+                now,
+                svc["duration_minutes"],
+                work,
+                [(r["starts_at"], r["ends_at"]) for r in busy],
+            )
 
-    def _validate_slot(self,c,o,staff_id,start,duration,now):
-        tz=timezone(o["timezone"]); require(eligible(start,now,tz),"outside_booking_window",409)
-        require(0<duration<=1500,"outside_schedule",409)
-        end=start+timedelta(minutes=duration)
-        day=start.astimezone(tz).date()
-        require(covers(self._working(c,o["id"],staff_id,day,tz),start,end,tz),"outside_schedule",409)
+    def _validate_slot(self, c, o, staff_id, start, duration, now):
+        tz = timezone(o["timezone"])
+        require(eligible(start, now, tz), "outside_booking_window", 409)
+        require(0 < duration <= 1500, "outside_schedule", 409)
+        end = start + timedelta(minutes=duration)
+        day = start.astimezone(tz).date()
+        require(
+            covers(self._working(c, o["id"], staff_id, day, tz), start, end, tz),
+            "outside_schedule",
+            409,
+        )
         return end
 
-    def _op(self,c,org,actor,key,fp):
-        require(isinstance(key,str) and 0<len(key)<=128 and key==key.strip(),"invalid_operation_id")
-        previous=row(c,select(m.operations).where(m.operations.c.organization_id==org,
-            m.operations.c.actor_profile_id==actor,m.operations.c.operation_id==key))
+    def _op(self, c, org, actor, key, fp):
+        require(
+            isinstance(key, str) and 0 < len(key) <= 128 and key == key.strip(),
+            "invalid_operation_id",
+        )
+        previous = row(
+            c,
+            select(m.operations).where(
+                m.operations.c.organization_id == org,
+                m.operations.c.actor_profile_id == actor,
+                m.operations.c.operation_id == key,
+            ),
+        )
         if previous:
-            require(previous["fingerprint"]==fp,"operation_conflict",409)
+            require(previous["fingerprint"] == fp, "operation_conflict", 409)
         return previous
 
-    def _record(self,c,org,actor,key,fp,booking,kind,old,now,notify=False):
-        b=booking
-        c.execute(insert(m.operations).values(organization_id=org,actor_profile_id=actor,operation_id=key,
-                 fingerprint=fp,booking_id=b["id"],created_at=now))
-        after=safe_booking(b)
-        c.execute(insert(m.history).values(organization_id=org,booking_id=b["id"],actor_profile_id=actor,
-             version=b["version"],kind=kind,before=safe_booking(old) if old else None,after=after,created_at=now))
-        self._audit(c,org,actor,"booking."+kind,b["id"],{"version":b["version"]},now)
+    def _record(self, c, org, actor, key, fp, booking, kind, old, now, notify=False):
+        b = booking
+        c.execute(
+            insert(m.operations).values(
+                organization_id=org,
+                actor_profile_id=actor,
+                operation_id=key,
+                fingerprint=fp,
+                booking_id=b["id"],
+                created_at=now,
+            )
+        )
+        after = safe_booking(b)
+        c.execute(
+            insert(m.history).values(
+                organization_id=org,
+                booking_id=b["id"],
+                actor_profile_id=actor,
+                version=b["version"],
+                kind=kind,
+                before=safe_booking(old) if old else None,
+                after=after,
+                created_at=now,
+            )
+        )
+        self._audit(
+            c, org, actor, "booking." + kind, b["id"], {"version": b["version"]}, now
+        )
         if notify:
-            c.execute(insert(m.outbox).values(organization_id=org,booking_id=b["id"],booking_version=b["version"],
-                recipient_profile_id=b["client_profile_id"],kind=kind,created_at=now))
-        self._bump_schedule(c,org,now)
+            c.execute(
+                insert(m.outbox).values(
+                    organization_id=org,
+                    booking_id=b["id"],
+                    booking_version=b["version"],
+                    recipient_profile_id=b["client_profile_id"],
+                    kind=kind,
+                    due_at=now,
+                    created_at=now,
+                )
+            )
+        # Supersede all pending reminder plans from prior booking versions.
+        # This is an intent table, not a delivery worker; nothing is sent.
+        c.execute(
+            update(m.outbox)
+            .where(
+                m.outbox.c.booking_id == b["id"],
+                m.outbox.c.kind.like("reminder_%"),
+                m.outbox.c.booking_version < b["version"],
+            )
+            .values(superseded=True)
+        )
+        if b["status"] == "confirmed":
+            settings = row(
+                c,
+                select(m.notification_settings).where(
+                    m.notification_settings.c.organization_id == org
+                ),
+            )
+            for minutes in settings["reminder_minutes"] if settings["enabled"] else ():
+                due = instant(b["starts_at"]) - timedelta(minutes=minutes)
+                if due > now:
+                    c.execute(
+                        insert(m.outbox).values(
+                            organization_id=org,
+                            booking_id=b["id"],
+                            booking_version=b["version"],
+                            recipient_profile_id=b["client_profile_id"],
+                            kind=f"reminder_{minutes}",
+                            due_at=due,
+                            created_at=now,
+                        )
+                    )
+        self._bump_schedule(c, org, now)
 
-    def _booking(self,c,org,bid):
-        b=row(c,select(m.bookings).where(m.bookings.c.organization_id==org,m.bookings.c.id==bid))
-        require(b is not None,"not_found",404)
+    def _booking(self, c, org, bid):
+        b = row(
+            c,
+            select(m.bookings).where(
+                m.bookings.c.organization_id == org, m.bookings.c.id == bid
+            ),
+        )
+        require(b is not None, "not_found", 404)
         return b
 
-    def create_booking(self,actor,org,staff_id,service_id,start,name,phone,key,now):
-        start,now=instant(start),instant(now); name=nonblank(name)
-        require(phone is None or isinstance(phone,str)); phone=phone.strip() or None if phone is not None else None
-        fp=fingerprint({"kind":"create","staff":staff_id,"service":service_id,"start":start.isoformat(),"name":name,"phone":phone})
+    def create_booking(
+        self, actor, org, staff_id, service_id, start, name, phone, key, now
+    ):
+        start, now = instant(start), instant(now)
+        name = nonblank(name)
+        require(phone is None or (isinstance(phone, str) and "\x00" not in phone))
+        phone = phone.strip() or None if phone is not None else None
+        fp = fingerprint(
+            {
+                "kind": "create",
+                "staff": staff_id,
+                "service": service_id,
+                "start": start.isoformat(),
+                "name": name,
+                "phone": phone,
+            }
+        )
         with self.transaction() as c:
-            self._actor(c,actor); o=self._org(c,org,write=True)
-            prev=self._op(c,org,actor,key,fp)
+            self._actor(c, actor)
+            o = self._org(c, org, write=True)
+            prev = self._op(c, org, actor, key, fp)
             if prev:
-                b=self._booking(c,org,prev["booking_id"])
-                require(b["client_profile_id"]==actor,"not_found",404)
-                return {**public_booking(b),"replayed":True}
-            svc=self._assignment(c,org,staff_id,service_id)
-            end=self._validate_slot(c,o,staff_id,start,svc["duration_minutes"],now)
-            card=row(c,select(m.cards).where(m.cards.c.organization_id==org,m.cards.c.profile_id==actor))
-            card_id=card["id"] if card else ident(c,m.cards,organization_id=org,profile_id=actor,display_name=name,
-                                                  phone=phone,created_at=now,updated_at=now)
+                b = self._booking(c, org, prev["booking_id"])
+                require(b["client_profile_id"] == actor, "not_found", 404)
+                return {**public_booking(b), "replayed": True}
+            svc = self._assignment(c, org, staff_id, service_id)
+            end = self._validate_slot(
+                c, o, staff_id, start, svc["duration_minutes"], now
+            )
+            card = row(
+                c,
+                select(m.cards).where(
+                    m.cards.c.organization_id == org, m.cards.c.profile_id == actor
+                ),
+            )
+            card_id = (
+                card["id"]
+                if card
+                else ident(
+                    c,
+                    m.cards,
+                    organization_id=org,
+                    profile_id=actor,
+                    display_name=name,
+                    phone=phone,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
             # Existing card contact data is not overwritten by an unrelated booking.
-            b_id=ident(c,m.bookings,organization_id=org,staff_id=staff_id,service_id=service_id,client_profile_id=actor,
-                       client_card_id=card_id,starts_at=start,ends_at=end,client_name=name,client_phone=phone,
-                       service_duration_minutes=svc["duration_minutes"],service_price_kopecks=svc["price_kopecks"],
-                       created_at=now,updated_at=now)
-            b=self._booking(c,org,b_id); self._record(c,org,actor,key,fp,b,"created",None,now)
-            return {**public_booking(b),"replayed":False}
+            b_id = ident(
+                c,
+                m.bookings,
+                organization_id=org,
+                staff_id=staff_id,
+                service_id=service_id,
+                client_profile_id=actor,
+                client_card_id=card_id,
+                starts_at=start,
+                ends_at=end,
+                organization_timezone=o["timezone"],
+                client_name=name,
+                client_phone=phone,
+                service_duration_minutes=svc["duration_minutes"],
+                service_price_kopecks=svc["price_kopecks"],
+                created_at=now,
+                updated_at=now,
+            )
+            b = self._booking(c, org, b_id)
+            self._record(c, org, actor, key, fp, b, "created", None, now, notify=True)
+            return {**public_booking(b), "replayed": False}
 
-    def _mutate(self,actor,org,bid,version,key,now,new_start=None):
-        now=instant(now); require(type(version)is int and version>0)
-        start=instant(new_start) if new_start is not None else None
-        kind="rescheduled" if start is not None else "cancelled"
-        fp=fingerprint({"kind":kind,"booking_id":bid,"version":version,"start":start.isoformat() if start else None})
+    def _mutate(self, actor, org, bid, version, key, now, new_start=None):
+        now = instant(now)
+        require(type(version) is int and version > 0)
+        start = instant(new_start) if new_start is not None else None
+        kind = "rescheduled" if start is not None else "cancelled"
+        fp = fingerprint(
+            {
+                "kind": kind,
+                "booking_id": bid,
+                "version": version,
+                "start": start.isoformat() if start else None,
+            }
+        )
         with self.transaction() as c:
-            self._actor(c,actor); o=self._org(c,org,write=True,active=False)
-            b=self._booking(c,org,bid); owner=self._owner(c,actor,org)
-            require(owner or b["client_profile_id"]==actor,"not_found",404)
-            prev=self._op(c,org,actor,key,fp)
+            self._actor(c, actor)
+            o = self._org(c, org, write=True, active=False)
+            b = self._booking(c, org, bid)
+            owner = self._owner(c, actor, org)
+            require(owner or b["client_profile_id"] == actor, "not_found", 404)
+            prev = self._op(c, org, actor, key, fp)
             if prev:
-                require(prev["booking_id"]==bid,"operation_conflict",409)
-                return {**public_booking(b),"replayed":True}
-            require(b["version"]==version,"stale_version",409)
-            require(b["status"]=="confirmed","booking_not_confirmed",409)
-            old_start=instant(b["starts_at"])
-            require(old_start>now and (owner or old_start>=now+timedelta(hours=1)),"cancellation_window",409)
+                require(prev["booking_id"] == bid, "operation_conflict", 409)
+                return {**public_booking(b), "replayed": True}
+            require(b["version"] == version, "stale_version", 409)
+            require(version < 2**31 - 1, "version_exhausted", 409)
+            require(now >= instant(b["updated_at"]), "stale_clock", 409)
+            require(b["status"] == "confirmed", "booking_not_confirmed", 409)
+            old_start = instant(b["starts_at"])
+            require(
+                old_start > now and (owner or old_start >= now + timedelta(hours=1)),
+                "cancellation_window",
+                409,
+            )
             if start is not None and start == old_start:
-                c.execute(insert(m.operations).values(organization_id=org,actor_profile_id=actor,operation_id=key,
-                    fingerprint=fp,booking_id=bid,created_at=now))
-                return {**public_booking(b),"replayed":False}
+                c.execute(
+                    insert(m.operations).values(
+                        organization_id=org,
+                        actor_profile_id=actor,
+                        operation_id=key,
+                        fingerprint=fp,
+                        booking_id=bid,
+                        created_at=now,
+                    )
+                )
+                return {**public_booking(b), "replayed": False}
             if start is not None:
-                require(o["is_active"],"not_found",404)
-                self._assignment(c,org,b["staff_id"],b["service_id"])
-                end=self._validate_slot(c,o,b["staff_id"],start,b["service_duration_minutes"],now)
-                values={"starts_at":start,"ends_at":end}
-            else: values={"status":"cancelled","cancelled_at":now}
-            c.execute(update(m.bookings).where(m.bookings.c.organization_id==org,m.bookings.c.id==bid,
-                m.bookings.c.version==version).values(**values,version=version+1,updated_at=now))
-            result=self._booking(c,org,bid)
-            self._record(c,org,actor,key,fp,result,kind,b,now,notify=owner and actor!=b["client_profile_id"])
-            return {**public_booking(result),"replayed":False}
+                require(o["is_active"], "not_found", 404)
+                self._assignment(c, org, b["staff_id"], b["service_id"])
+                end = self._validate_slot(
+                    c, o, b["staff_id"], start, b["service_duration_minutes"], now
+                )
+                values = {
+                    "starts_at": start,
+                    "ends_at": end,
+                    "organization_timezone": o["timezone"],
+                }
+            else:
+                values = {"status": "cancelled", "cancelled_at": now}
+            c.execute(
+                update(m.bookings)
+                .where(
+                    m.bookings.c.organization_id == org,
+                    m.bookings.c.id == bid,
+                    m.bookings.c.version == version,
+                )
+                .values(**values, version=version + 1, updated_at=now)
+            )
+            result = self._booking(c, org, bid)
+            self._record(c, org, actor, key, fp, result, kind, b, now, notify=owner)
+            return {**public_booking(result), "replayed": False}
 
-    def reschedule(self,actor,org,bid,version,start,key,now):
-        return self._mutate(actor,org,bid,version,key,now,new_start=instant(start))
+    def reschedule(self, actor, org, bid, version, start, key, now):
+        return self._mutate(
+            actor, org, bid, version, key, now, new_start=instant(start)
+        )
 
-    def cancel(self,actor,org,bid,version,key,now):
-        return self._mutate(actor,org,bid,version,key,now)
+    def cancel(self, actor, org, bid, version, key, now):
+        return self._mutate(actor, org, bid, version, key, now)
 
     @staticmethod
-    def _page(after,limit):
-        require(type(after)is int and after>=0 and type(limit)is int and 1<=limit<=100,"invalid_page")
+    def _page(after, limit):
+        require(
+            type(after) is int
+            and after >= 0
+            and type(limit) is int
+            and 1 <= limit <= 100,
+            "invalid_page",
+        )
 
-    def my_bookings(self,actor,after=0,limit=50):
-        self._page(after,limit)
+    def my_bookings(self, actor, after=0, limit=50):
+        self._page(after, limit)
         with self.transaction() as c:
-            self._actor(c,actor)
-            return [public_booking(b) for b in rows(c,select(m.bookings).where(m.bookings.c.client_profile_id==actor,
-                  m.bookings.c.id>after).order_by(m.bookings.c.id).limit(limit))]
+            self._actor(c, actor)
+            return [
+                public_booking(b)
+                for b in rows(
+                    c,
+                    select(m.bookings)
+                    .where(
+                        m.bookings.c.client_profile_id == actor, m.bookings.c.id > after
+                    )
+                    .order_by(m.bookings.c.id)
+                    .limit(limit),
+                )
+            ]
 
-    def _calendar_scope(self,c,actor,org,staff_id):
-        if self._owner(c,actor,org): return staff_id,True,True
-        member=row(c,select(m.employees.c.position_id,m.positions.c.schedule_scope).join(m.positions,
-            and_(m.positions.c.organization_id==m.employees.c.organization_id,m.positions.c.id==m.employees.c.position_id))
-            .where(m.employees.c.organization_id==org,m.employees.c.profile_id==actor,m.employees.c.is_active,m.positions.c.is_active))
-        require(bool(member and member["schedule_scope"]!="none"),"forbidden",403)
-        if member["schedule_scope"]=="own":
-            linked=row(c,select(m.staff.c.id).where(m.staff.c.organization_id==org,m.staff.c.profile_id==actor,m.staff.c.is_active))
-            require(bool(linked and (staff_id is None or staff_id==linked["id"])),"forbidden",403)
-            staff_id=linked["id"]
-        perms=set(c.execute(select(m.permissions.c.permission).where(m.permissions.c.organization_id==org,
-                                                    m.permissions.c.position_id==member["position_id"])).scalars())
-        return staff_id,"clients.view" in perms,"clients.view" in perms and "services.view" in perms
+    def _calendar_scope(self, c, actor, org, staff_id):
+        if self._owner(c, actor, org):
+            return staff_id, True, True
+        member = row(
+            c,
+            select(m.employees.c.position_id, m.positions.c.schedule_scope)
+            .join(
+                m.positions,
+                and_(
+                    m.positions.c.organization_id == m.employees.c.organization_id,
+                    m.positions.c.id == m.employees.c.position_id,
+                ),
+            )
+            .where(
+                m.employees.c.organization_id == org,
+                m.employees.c.profile_id == actor,
+                m.employees.c.is_active,
+                m.positions.c.is_active,
+            ),
+        )
+        require(bool(member and member["schedule_scope"] != "none"), "forbidden", 403)
+        if member["schedule_scope"] == "own":
+            linked = row(
+                c,
+                select(m.staff.c.id).where(
+                    m.staff.c.organization_id == org,
+                    m.staff.c.profile_id == actor,
+                    m.staff.c.is_active,
+                ),
+            )
+            require(
+                bool(linked and (staff_id is None or staff_id == linked["id"])),
+                "forbidden",
+                403,
+            )
+            staff_id = linked["id"]
+        perms = set(
+            c.execute(
+                select(m.permissions.c.permission).where(
+                    m.permissions.c.organization_id == org,
+                    m.permissions.c.position_id == member["position_id"],
+                )
+            ).scalars()
+        )
+        return (
+            staff_id,
+            "clients.view" in perms,
+            "clients.view" in perms and "services.view" in perms,
+        )
 
-    def calendar(self,actor,org,staff_id=None,after=0,limit=50):
-        self._page(after,limit)
+    def calendar(self, actor, org, staff_id=None, after=0, limit=50):
+        self._page(after, limit)
         with self.transaction() as c:
-            self._actor(c,actor); self._org(c,org)
-            scope,clients,services=self._calendar_scope(c,actor,org,staff_id)
-            query=select(m.bookings).where(m.bookings.c.organization_id==org,m.bookings.c.id>after)
-            if scope is not None: query=query.where(m.bookings.c.staff_id==scope)
-            result=[]
-            for b in rows(c,query.order_by(m.bookings.c.id).limit(limit)):
-                if clients and services: item=public_booking(b)
+            self._actor(c, actor)
+            self._org(c, org, active=False)
+            scope, clients, services = self._calendar_scope(c, actor, org, staff_id)
+            query = select(m.bookings).where(
+                m.bookings.c.organization_id == org, m.bookings.c.id > after
+            )
+            if scope is not None:
+                query = query.where(m.bookings.c.staff_id == scope)
+            result = []
+            for b in rows(c, query.order_by(m.bookings.c.id).limit(limit)):
+                if clients and services:
+                    item = public_booking(b)
                 else:
-                    item={"id":b["id"],"starts_at":instant(b["starts_at"]).isoformat(),
-                          "ends_at":instant(b["ends_at"]).isoformat(),"status":b["status"],"version":b["version"],
-                          "label":b["client_name"] if clients else "Занято"}
-                    if services: item["service_id"]=b["service_id"]
+                    item = {
+                        "id": b["id"],
+                        "starts_at": instant(b["starts_at"]).isoformat(),
+                        "ends_at": instant(b["ends_at"]).isoformat(),
+                        "status": b["status"],
+                        "version": b["version"],
+                        "label": b["client_name"] if clients else "Занято",
+                    }
+                    if services:
+                        item["service_id"] = b["service_id"]
                 result.append(item)
             return result
 
-    def client_cards(self,actor,org,after=0,limit=50):
-        self._page(after,limit)
+    def client_cards(self, actor, org, after=0, limit=50):
+        self._page(after, limit)
         with self.transaction() as c:
-            self._actor(c,actor); self._org(c,org)
-            require(self._owner(c,actor,org),"forbidden",403)
-            return rows(c,select(m.cards.c.id,m.cards.c.display_name,m.cards.c.phone).where(
-                    m.cards.c.organization_id==org,m.cards.c.id>after).order_by(m.cards.c.id).limit(limit))
+            self._actor(c, actor)
+            self._org(c, org)
+            require(self._owner(c, actor, org), "forbidden", 403)
+            return rows(
+                c,
+                select(m.cards.c.id, m.cards.c.display_name, m.cards.c.phone)
+                .where(m.cards.c.organization_id == org, m.cards.c.id > after)
+                .order_by(m.cards.c.id)
+                .limit(limit),
+            )
 
-    def booking_history(self,actor,org,bid):
+    def booking_history(self, actor, org, bid):
         with self.transaction() as c:
-            self._actor(c,actor); self._org(c,org,active=False)
-            b=self._booking(c,org,bid)
-            require(self._owner(c,actor,org) or b["client_profile_id"]==actor,"not_found",404)
-            return rows(c,select(m.history.c.version,m.history.c.kind,m.history.c.before,m.history.c.after,
-                    m.history.c.created_at).where(m.history.c.organization_id==org,m.history.c.booking_id==bid)
-                    .order_by(m.history.c.version))
+            self._actor(c, actor)
+            self._org(c, org, active=False)
+            b = self._booking(c, org, bid)
+            require(
+                self._owner(c, actor, org) or b["client_profile_id"] == actor,
+                "not_found",
+                404,
+            )
+            return rows(
+                c,
+                select(
+                    m.history.c.version,
+                    m.history.c.kind,
+                    m.history.c.before,
+                    m.history.c.after,
+                    m.history.c.created_at,
+                )
+                .where(
+                    m.history.c.organization_id == org, m.history.c.booking_id == bid
+                )
+                .order_by(m.history.c.version),
+            )

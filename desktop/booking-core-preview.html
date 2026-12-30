@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TIMEPOLIS · онлайн-запись</title>
+  <link rel="stylesheet" href="/core-preview.css">
+  <script defer src="/core-preview.js"></script>
+</head>
+<body>
+<header><div class="brand">TIME<span>POLIS</span></div><div class="badge">ЗАКРЫТЫЙ ТЕСТ · 2.12</div></header>
+<main>
+<section class="hero"><h1>Расписание без ручных слотов</h1><p>Тестовая запись, перенос и отмена на PostgreSQL. Только вымышленные профили и данные.</p></section>
+<section class="panel login"><h2>Тестовый вход</h2><label>Код из терминала <input type="password" id="token" autocomplete="off"></label><button id="login">Войти / сменить профиль</button></section>
+<p id="message" role="status" aria-live="polite"></p>
+<div id="workspace" hidden>
+<section class="panel"><div class="title-row"><h2>Организация</h2><button class="secondary" id="refreshOrgs">Обновить</button></div><label>Выбрать организацию <select id="org"></select></label>
+<div class="inline"><label>Название новой <input id="orgName" placeholder="Барбершоп «Пример»"></label><label>Часовой пояс <input id="tz" value="Europe/Moscow"></label><button id="newOrg">Создать</button></div></section>
+<section id="ownerPanel" class="panel" hidden><h2>Настройка бизнеса</h2>
+<div class="grid"><article><h3>Мастер</h3><label>Имя <input id="staffName"></label><label>Тестовое подтверждение (необязательно) <input type="password" id="staffProof" autocomplete="off"></label><button id="newStaff">Добавить мастера</button></article>
+<article><h3>Услуга</h3><label>Название <input id="serviceName"></label><label>Длительность, мин <input id="duration" type="number" min="1" value="60"></label><label>Цена, ₽ <input id="price" type="number" step="0.01" min="0" value="1500"></label><button id="newService">Добавить услугу</button></article>
+<article><h3>Назначения</h3><p>Выберите мастер и услугу в разделе записи ниже.</p><button id="assign">Назначить услугу мастеру</button><button class="secondary" id="grant">Разрешить своё расписание мастеру</button><button class="secondary" id="revoke" hidden>Отозвать доступ мастера</button></article>
+<article><h3>График выбранного дня недели</h3><label>Начало <input id="from" type="time" value="09:00"></label><label>Окончание <input id="to" type="time" value="18:00"></label><button id="saveSchedule">Сохранить график</button><button class="secondary" id="closeDay">Закрыть выбранную дату</button><button class="secondary" id="openDay">Снять исключения даты</button></article></div>
+</section>
+<section class="panel"><h2>Новая запись</h2><div class="grid booking"><label>Дата <input id="day" type="date"></label><label>Мастер <select id="staff"></select></label><label>Услуга <select id="service"></select></label><button id="availability">Показать свободное время</button></div><label>Свободное время <select id="slots"></select></label>
+<div class="inline"><label>Имя клиента <input id="clientName"></label><label>Телефон (необязательно) <input id="phone" type="tel"></label><button id="book">Записаться</button></div></section>
+<section class="panel"><div class="title-row"><h2>Мои записи</h2><button class="secondary" id="refreshMine">Обновить</button></div><p class="hint">Для переноса выберите новое свободное время выше и нажмите «Перенести» у записи.</p><div id="mine"></div></section>
+<section class="panel"><div class="title-row"><h2>Рабочий календарь</h2><button class="secondary" id="refreshCalendar">Обновить календарь</button></div><div id="calendar"></div></section>
+<section id="cardsPanel" class="panel" hidden><div class="title-row"><h2>Клиентская база организации</h2><button class="secondary" id="refreshCards">Обновить</button></div><div id="cards"></div></section>
+</div>
+</main><footer>TIMEPOLIS · экспериментальная модель, не публичный сервис</footer>
+</body></html>
