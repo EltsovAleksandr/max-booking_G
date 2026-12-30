@@ -1,11 +1,17 @@
 # MAX Booking: точки остановки
 
+## 30 декабря 2026 · CHANGE-052 · этап 2.11
+
+Ветка `feature/2.11-staging-infrastructure`, проверенная база main `c509ecd1078b2dc62cff68603b29075129382d2f`; кандидат в текущем коммите (SHA фиксируется Git). [Аудит и план staging](STAGING_DEPLOYMENT.md), [backup](BACKUP_RESTORE.md), [rollback](DEPLOYMENT_ROLLBACK.md). 526 календарных +105 основных =631 успешно, 4 PG Live skipped; native HTTP/TLS, Caddy config, SQLite backup/restore/restart, synthetic auth и privacy tests прошли. Compose config и multiarch manifests/wheels проверены; daemon Docker Desktop недоступен, реальная контейнерная сборка/запуск/откат/ресурсы и PG не испытаны. Повторный прогон опубликованного ee06675 на Mac и облачном Linux: 631/631 успешных и 4 PG Live skipped в каждой среде, native HTTP/TLS и backup/restore прошли; облачный Docker также отсутствует. PR для независимого аудита, не merge. MacBook импорт и iPhone sync подтверждены владельцем; concurrent main `483ef01` фиксирует срабатывание короткого напоминания на обоих устройствах в 12:13 МСК, стандартные напоминания и подписка CRM ещё не испытаны; 2.10.6–2.10.8 в плане. Следующий шаг Codex: полный smoke на рабочем Docker и решение по P0/P1 до закрытого пилота; без публичного развёртывания.
+
 Новые записи добавляются сверху при паузе или передаче работы. Здесь фиксируем, где продолжить; решения и дорожная карта остаются в [PROJECT_PLAN.md](PROJECT_PLAN.md).
 
 
-## 30 декабря 2026 · CHANGE-052 · этап 2.11
+## 30 декабря 2026 · этап 2.10.5 · Apple Calendar
 
-Ветка `feature/2.11-staging-infrastructure`, проверенная база main `c509ecd1078b2dc62cff68603b29075129382d2f`; кандидат в текущем коммите (SHA фиксируется Git). [Аудит и план staging](STAGING_DEPLOYMENT.md), [backup](BACKUP_RESTORE.md), [rollback](DEPLOYMENT_ROLLBACK.md). 526 календарных +105 основных =631 успешно, 4 PG Live skipped; native HTTP/TLS, Caddy config, SQLite backup/restore/restart, synthetic auth и privacy tests прошли. Compose config и multiarch manifests/wheels проверены; daemon Docker Desktop недоступен, реальная контейнерная сборка/запуск/откат/ресурсы и PG не испытаны. Повторный прогон опубликованного ee06675 на Mac и облачном Linux: 631/631 успешных и 4 PG Live skipped в каждой среде, native HTTP/TLS и backup/restore прошли; облачный Docker также отсутствует. PR для независимого аудита, не merge. MacBook импорт и iPhone sync подтверждены владельцем, уведомления и подписка CRM — пока нет; 2.10.6–2.10.8 в плане. Следующий шаг Codex: полный smoke на рабочем Docker и решение по P0/P1 до закрытого пилота; без публичного развёртывания.
+Ветка `main`, проверенная база `c509ecd1078b2dc62cff68603b29075129382d2f`. Владелец импортировал `01_single_booking.ics` на MacBook в TIMEPOLIS TEST. Запись на 2 января 2027 года с 14:00 до 15:00 МСК появилась и на iPhone. В отдельном тесте `short_reminder.ics` напоминание сработало на обоих устройствах в 12:13 МСК. Автотесты прошли (526 календарных и 90 основных), 4 live PostgreSQL пропущены. Прямой импорт на iPhone, подписка, перенос и отмена пока не проверены.
+
+Следующий шаг — проверить перенос через `lifecycle/02_rescheduled.ics` в том же календаре и проверить наличие дублей на обоих устройствах.
 
 ## 29 декабря 2026 · CHANGE-051
 

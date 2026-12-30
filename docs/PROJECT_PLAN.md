@@ -750,17 +750,7 @@
 
 **Следующий шаг.** Проверить импорт одного файла на отдельном тестовом календаре Mac и iPhone. Реальные устройства, HTTPS в MAX/PWA, доставка изменений при неизменном SEQUENCE и уведомления на телефоне пока не проверены.
 
-### CHANGE-052 — 30.12.2026 · этап 2.11, инфраструктура закрытого staging
-
-**Основание:** отдельная ветка `feature/2.11-staging-infrastructure` от проверенного main `c509ecd1078b2dc62cff68603b29075129382d2f`; PR #7 объединён после CHANGE-051. Владелец подтвердил импорт ICS на MacBook, верное событие, оба напоминания и появление на iPhone. Срабатывание уведомления и автоматическая подписка CRM не подтверждены. Этапы 2.10.6–2.10.8 остаются в плане.
-
-**Результат кандидата:** [аудит](DEPLOYMENT_READINESS.md), [staging](STAGING_DEPLOYMENT.md), [backup/restore](BACKUP_RESTORE.md), [обновление и откат](DEPLOYMENT_ROLLBACK.md). Изолированная Docker/Compose конфигурация SQLite MVP, Caddy, loopback/SSH, HTTPS internal CA (без публичного адреса), явный polling opt-in, PG17.12 подготовительный профиль, строгие настройки, readiness, безопасные логи, онлайн backup, отдельный restore и контролируемая смена образа. Рабочие API/SQLite/PG/Alembic и календарные эксперименты не изменены. CI только проект.
-
-**Проверки:** исходные 616 успешно + 4 PG live skipped. Кандидат 526 календарных +105 основных (15 новых) =631 успешно, 4 PG live skipped; реальные native HTTP/TLS Caddy + Uvicorn, синтетическая запись, restart, backup/restore, privacy canaries; Compose config exit 0, два Caddy validate exit 0, OCI multiarch manifests и хешированные wheels для amd64/arm64. Docker Desktop на Mac не запустился, daemon недоступен; контейнерная сборка, запуск, фактический image rollback, PG и VPS-метрики НЕ проверены. Не объявлять развёртывание готовым.
-
-**Дополнительная опубликованная проверка:** Mac и облачный Linux x86_64: по 631 успешному тесту, 4 PG live skipped, реальный native Caddy/FastAPI HTTP/HTTPS, backup/restore/restart; Linux runtime lock установлен с проверкой SHA-256. В облаке Docker CLI/daemon/socket отсутствуют. Подробнее в STAGING_DEPLOYMENT.md.
-
-**Статус:** кандидат на независимый аудит, фактическая Docker-приёмка заблокирована. Следующий шаг — Codex запустить `python -m scripts.staging_smoke --compose` в изолированном Docker, сверить безопасность и ресурсы, затем согласовать закрытый запуск; не merge и не production без приёмки. Не покупаем VPS и не публикуем приложение.
+**Ручная проверка 30.12.2026.** Владелец импортировал `01_single_booking.ics` на MacBook в TIMEPOLIS TEST. Запись на 2 января 2027 года с 14:00 до 15:00 МСК появилась и на iPhone. В отдельном тесте `short_reminder.ics` напоминание сработало на обоих устройствах в 12:13 МСК. Проверить перенос через `lifecycle/02_rescheduled.ics` в том же календаре и проверить наличие дублей на обоих устройствах.
 
 ## 10. Открытые вопросы
 
@@ -821,3 +811,17 @@
 3. указать, что является фактическим состоянием;
 4. решить: исправляем код или меняем план;
 5. зафиксировать итог отдельным коммитом.
+
+## 12. Продолжение журнала изменений · 30 декабря 2026 года
+
+### CHANGE-052 — 30.12.2026 · этап 2.11, инфраструктура закрытого staging
+
+**Основание:** отдельная ветка `feature/2.11-staging-infrastructure` от проверенного main `c509ecd1078b2dc62cff68603b29075129382d2f`; PR #7 объединён после CHANGE-051. Владелец подтвердил импорт ICS на MacBook, верное событие, оба напоминания и появление на iPhone. В ходе работы main получил `483ef01376eed7c19da4e2cbe51419334d88afa9`: владелец подтвердил срабатывание отдельного `short_reminder.ics` на MacBook и iPhone в 12:13 МСК. Срабатывание обоих стандартных напоминаний, прямой импорт iPhone, перенос/отмена и автоматическая подписка CRM пока не испытаны. Это только документация мобильного этапа, рабочий код базы для staging неизменен. Этапы 2.10.6–2.10.8 остаются в плане.
+
+**Результат кандидата:** [аудит](DEPLOYMENT_READINESS.md), [staging](STAGING_DEPLOYMENT.md), [backup/restore](BACKUP_RESTORE.md), [обновление и откат](DEPLOYMENT_ROLLBACK.md). Изолированная Docker/Compose конфигурация SQLite MVP, Caddy, loopback/SSH, HTTPS internal CA (без публичного адреса), явный polling opt-in, PG17.12 подготовительный профиль, строгие настройки, readiness, безопасные логи, онлайн backup, отдельный restore и контролируемая смена образа. Рабочие API/SQLite/PG/Alembic и календарные эксперименты не изменены. CI только проект.
+
+**Проверки:** исходные 616 успешно + 4 PG live skipped. Кандидат 526 календарных +105 основных (15 новых) =631 успешно, 4 PG live skipped; реальные native HTTP/TLS Caddy + Uvicorn, синтетическая запись, restart, backup/restore, privacy canaries; Compose config exit 0, два Caddy validate exit 0, OCI multiarch manifests и хешированные wheels для amd64/arm64. Docker Desktop на Mac не запустился, daemon недоступен; контейнерная сборка, запуск, фактический image rollback, PG и VPS-метрики НЕ проверены. Не объявлять развёртывание готовым.
+
+**Дополнительная опубликованная проверка:** Mac и облачный Linux x86_64: по 631 успешному тесту, 4 PG live skipped, реальный native Caddy/FastAPI HTTP/HTTPS, backup/restore/restart; Linux runtime lock установлен с проверкой SHA-256. В облаке Docker CLI/daemon/socket отсутствуют. Подробнее в STAGING_DEPLOYMENT.md.
+
+**Статус:** кандидат на независимый аудит, фактическая Docker-приёмка заблокирована. Следующий шаг — Codex запустить `python -m scripts.staging_smoke --compose` в изолированном Docker, сверить безопасность и ресурсы, затем согласовать закрытый запуск; не merge и не production без приёмки. Не покупаем VPS и не публикуем приложение.

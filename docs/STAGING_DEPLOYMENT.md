@@ -81,7 +81,7 @@ Native smoke: реальный локальный Uvicorn+Caddy, временн�
 
 | Проверка | Факт |
 |---|---|
-| База main | c509ecd1078b2dc62cff68603b29075129382d2f, PR #7 объединён |
+| База main | c509ecd1078b2dc62cff68603b29075129382d2f, PR #7 объединён. При разработке main продвинулся до 483ef01376eed7c19da4e2cbe51419334d88afa9: только четыре документа мобильного календаря (владелец подтвердил короткое напоминание на Mac + iPhone в 12:13 МСК). Стадия не меняет календарный код. |
 | Среда | macOS 27.0.1 arm64, Python 3.12.10, SQLite 3.49.1, FastAPI 0.170.4, SQLAlchemy 2.0.59, Uvicorn 0.58.0 |
 | Docker CLI | 29.10.1, Compose v5.8.1; `config --quiet` обычный и polling+pg-prep: exit 0 |
 | Daemon / build / containers | `docker info` exit 1, docker.sock отсутствует. `open -a Docker`, открытие app bundle и `docker desktop start --timeout 60` не запустили Desktop (LS errors). Compose smoke exit 1 на daemon preflight: ни образов, ни контейнеров не было. |
