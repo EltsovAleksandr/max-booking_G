@@ -431,6 +431,7 @@ org_settings = Table(
     metadata,
     org_col(primary_key=True),
     Column("schedule_version", BigInteger, nullable=False, server_default=text("0")),
+    Column("offer_version", BigInteger, nullable=False, server_default=text("0")),
     created(),
     updated(),
 )

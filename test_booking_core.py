@@ -139,8 +139,38 @@ class PostgreSQLCoreTest(unittest.TestCase):
             self.owner, self.org, self.staff, [(DAY.isoweekday(), 540, 1080)], NOW
         )
 
-    def booking(self, start=START, key="create", actor=None):
+    def _create(
+        self,
+        actor,
+        org,
+        staff,
+        service,
+        start,
+        name,
+        phone,
+        key,
+        now,
+        *,
+        offer_token=None,
+    ):
+        offer_token = (
+            offer_token or self.core.offer_for(actor, org, staff, service)["token"]
+        )
         return self.core.create_booking(
+            actor,
+            org,
+            staff,
+            service,
+            start,
+            name,
+            phone,
+            key,
+            now,
+            offer_token=offer_token,
+        )
+
+    def booking(self, start=START, key="create", actor=None, offer_token=None):
+        return self._create(
             actor or self.client,
             self.org,
             self.staff,
@@ -150,6 +180,7 @@ class PostgreSQLCoreTest(unittest.TestCase):
             None,
             key,
             NOW,
+            offer_token=offer_token,
         )
 
     def available(self):
@@ -351,7 +382,7 @@ class PostgreSQLCoreTest(unittest.TestCase):
     def test_lead_cancel_and_timezone(self):
         self.rejected(
             "outside_booking_window",
-            lambda: self.core.create_booking(
+            lambda: self._create(
                 self.client,
                 self.org,
                 self.staff,
@@ -402,6 +433,10 @@ class PostgreSQLCoreTest(unittest.TestCase):
             clients = [
                 ident(c, m.profiles, display_name="Synthetic") for _ in range(100)
             ]
+        offers = [
+            self.core.offer_for(a, self.org, self.staff, self.service)["token"]
+            for a in clients
+        ]
         gate = threading.Barrier(100)
         pids = set()
         lock = threading.Lock()
@@ -415,7 +450,7 @@ class PostgreSQLCoreTest(unittest.TestCase):
         def run(i):
             gate.wait(timeout=20)
             try:
-                self.booking(key=f"race-{i}", actor=clients[i])
+                self.booking(key=f"race-{i}", actor=clients[i], offer_token=offers[i])
                 return "ok"
             except CoreError as exc:
                 return exc.code
@@ -561,10 +596,10 @@ class PostgreSQLCoreTest(unittest.TestCase):
         starts = local_instants(d, 120, tz)
         options = self.core.availability(self.client, org, staff, service, d, now)
         self.assertTrue(all(x in options for x in starts))
-        one = self.core.create_booking(
+        one = self._create(
             self.client, org, staff, service, starts[0], "Synthetic", None, "fold1", now
         )
-        two = self.core.create_booking(
+        two = self._create(
             self.other, org, staff, service, starts[1], "Synthetic", None, "fold2", now
         )
         self.assertNotEqual(one["starts_at"], two["starts_at"])
@@ -608,7 +643,7 @@ class PostgreSQLCoreTest(unittest.TestCase):
         self.core.set_weekly(
             self.other, other_org, other_staff, [(DAY.isoweekday(), 540, 1080)], NOW
         )
-        second = self.core.create_booking(
+        second = self._create(
             self.client,
             other_org,
             other_staff,
@@ -630,7 +665,7 @@ class PostgreSQLCoreTest(unittest.TestCase):
         from backend.booking_core.calendar_export import export_own_booking
 
         namespace = uuid4()
-        b = self.core.create_booking(
+        b = self._create(
             self.client,
             self.org,
             self.staff,
@@ -708,7 +743,7 @@ class PostgreSQLCoreTest(unittest.TestCase):
 
     def test_reminders_skip_past(self):
         short_now = START - timedelta(hours=3)
-        b = self.core.create_booking(
+        b = self._create(
             self.client,
             self.org,
             self.staff,

@@ -120,7 +120,8 @@ class BookingCoreAPITest(unittest.TestCase):
         available = (
             f"{base}/availability?staff_id={staff}&service_id={service}&day=2027-01-02"
         )
-        slots = self.call("GET", available, "customer")
+        proposal = self.call("GET", available, "customer")
+        slots = proposal["starts"]
         self.assertEqual(len(slots), 33)
         start = slots[0]
         new = slots[8]
@@ -130,9 +131,10 @@ class BookingCoreAPITest(unittest.TestCase):
             "starts_at": start,
             "client_name": "Synthetic customer",
             "operation_id": "create-1",
+            "offer_token": proposal["offer"]["token"],
         }
         b = self.call("POST", base + "/bookings", "customer", payload, 201)
-        self.assertNotIn(start, self.call("GET", available, "customer"))
+        self.assertNotIn(start, self.call("GET", available, "customer")["starts"])
         self.assertEqual(
             self.call("POST", base + "/bookings", "customer", payload, 200)["id"],
             b["id"],
@@ -156,7 +158,7 @@ class BookingCoreAPITest(unittest.TestCase):
             "customer",
             {"version": 1, "starts_at": new, "operation_id": "move-1"},
         )
-        slots_after = self.call("GET", available, "customer")
+        slots_after = self.call("GET", available, "customer")["starts"]
         self.assertIn(start, slots_after)
         self.assertNotIn(new, slots_after)
         self.call(
@@ -165,7 +167,7 @@ class BookingCoreAPITest(unittest.TestCase):
             "customer",
             {"version": 2, "operation_id": "cancel-1"},
         )
-        self.assertIn(new, self.call("GET", available, "customer"))
+        self.assertIn(new, self.call("GET", available, "customer")["starts"])
         self.assertEqual(
             [x["kind"] for x in self.call("GET", booking + "/history", "customer")],
             ["created", "rescheduled", "cancelled"],
@@ -218,6 +220,9 @@ class BookingCoreAPITest(unittest.TestCase):
             "client_name": "Synthetic",
             "operation_id": "create",
             "client_profile_id": self.other,
+            "offer_token": self.core.offer_for(self.customer, org, staff, service)[
+                "token"
+            ],
         }
         self.call("POST", base + "/bookings", "customer", payload, 422)
         payload.pop("client_profile_id")
@@ -238,8 +243,170 @@ class BookingCoreAPITest(unittest.TestCase):
             "POST",
             base + "/bookings",
             "other",
-            {**payload, "operation_id": "other"},
+            {
+                **payload,
+                "operation_id": "other",
+                "offer_token": self.core.offer_for(self.other, org, staff, service)[
+                    "token"
+                ],
+            },
             409,
         )
         self.assertEqual(error, {"error": "overlap"})
         self.call("GET", base + "/calendar?staff_id=999999", "master", code=403)
+
+    def test_offer_changed_and_replay_preserves_snapshot(self):
+        org, staff, service, _ = self.setup_catalog()
+        base = f"organizations/{org}"
+        url = (
+            f"{base}/availability?staff_id={staff}&service_id={service}&day=2027-01-02"
+        )
+        result = self.call("GET", url, "customer")
+        offer = result["offer"]
+        self.assertEqual(
+            (offer["price_kopecks"], offer["duration_minutes"]), ("250000", 60)
+        )
+        payload = {
+            "staff_id": staff,
+            "service_id": service,
+            "starts_at": result["starts"][0],
+            "client_name": "Synthetic",
+            "operation_id": "original",
+            "offer_token": offer["token"],
+        }
+        self.call(
+            "POST", base + "/bookings", "customer", {**payload, "price_kopecks": 1}, 422
+        )
+        self.call(
+            "POST",
+            base + "/bookings",
+            "customer",
+            {**payload, "duration_minutes": 1},
+            422,
+        )
+        missing = dict(payload)
+        missing.pop("offer_token")
+        self.call("POST", base + "/bookings", "customer", missing, 422)
+        created = self.call("POST", base + "/bookings", "customer", payload, 201)
+        stale = {**payload, "operation_id": "second", "starts_at": result["starts"][8]}
+        self.call(
+            "PUT",
+            f"{base}/services/{service}",
+            json={
+                "name": "Стрижка",
+                "duration_minutes": 90,
+                "price_kopecks": 310000,
+                "is_active": True,
+            },
+        )
+        error = self.call("POST", base + "/bookings", "customer", stale, 409)
+        self.assertEqual(error["error"], "offer_changed")
+        revised = error["offer"]
+        self.assertEqual(
+            (revised["price_kopecks"], revised["duration_minutes"]), ("310000", 90)
+        )
+        self.assertNotEqual(revised["token"], offer["token"])
+        self.assertEqual(len(self.call("GET", "me/bookings", "customer")), 1)
+        replay = self.call("POST", base + "/bookings", "customer", payload, 200)
+        self.assertEqual(
+            (
+                replay["id"],
+                replay["service_price_kopecks"],
+                replay["service_duration_minutes"],
+            ),
+            (created["id"], 250000, 60),
+        )
+        accepted = self.call(
+            "POST",
+            base + "/bookings",
+            "customer",
+            {**stale, "offer_token": revised["token"]},
+            201,
+        )
+        self.assertEqual(
+            (accepted["service_price_kopecks"], accepted["service_duration_minutes"]),
+            (310000, 90),
+        )
+        self.call("PATCH", base + "/activity", json={"is_active": False})
+        replay = self.call("POST", base + "/bookings", "customer", payload, 200)
+        self.assertEqual(replay["id"], created["id"])
+
+    def test_offer_unavailable_and_catalog_changes(self):
+        org, staff, service, _ = self.setup_catalog()
+        base = f"organizations/{org}"
+        url = (
+            f"{base}/availability?staff_id={staff}&service_id={service}&day=2027-01-02"
+        )
+        result = self.call("GET", url, "customer")
+        payload = {
+            "staff_id": staff,
+            "service_id": service,
+            "starts_at": result["starts"][0],
+            "client_name": "Synthetic",
+            "operation_id": "original",
+            "offer_token": result["offer"]["token"],
+        }
+        self.call(
+            "PUT", f"{base}/staff/{staff}", json={"name": "Renamed", "is_active": True}
+        )
+        self.assertEqual(
+            self.call("POST", base + "/bookings", "customer", payload, 409)["error"],
+            "offer_changed",
+        )
+        current = self.call("GET", url, "customer")["offer"]
+        self.assertEqual(current["staff_name"], "Renamed")
+        payload["offer_token"] = current["token"]
+        for endpoint, disabled, enabled in (
+            (
+                f"{base}/staff/{staff}/services",
+                {"service_id": service, "is_active": False},
+                {"service_id": service, "is_active": True},
+            ),
+            (
+                f"{base}/services/{service}",
+                {
+                    "name": "Стрижка",
+                    "duration_minutes": 60,
+                    "price_kopecks": 250000,
+                    "is_active": False,
+                },
+                {
+                    "name": "Стрижка",
+                    "duration_minutes": 60,
+                    "price_kopecks": 250000,
+                    "is_active": True,
+                },
+            ),
+            (
+                f"{base}/staff/{staff}",
+                {"name": "Renamed", "is_active": False},
+                {"name": "Renamed", "is_active": True},
+            ),
+        ):
+            self.call("PUT", endpoint, json=disabled)
+            self.assertEqual(
+                self.call("POST", base + "/bookings", "customer", payload, 409)[
+                    "error"
+                ],
+                "offer_unavailable",
+            )
+            self.call("PUT", endpoint, json=enabled)
+            error = self.call("POST", base + "/bookings", "customer", payload, 409)
+            self.assertEqual(error["error"], "offer_changed")
+            payload["offer_token"] = error["offer"]["token"]
+        self.call("PATCH", base + "/activity", json={"is_active": False})
+        self.assertEqual(
+            self.call("POST", base + "/bookings", "customer", payload, 409)["error"],
+            "offer_unavailable",
+        )
+        self.call("PATCH", base + "/activity", json={"is_active": True})
+        error = self.call("POST", base + "/bookings", "customer", payload, 409)
+        self.assertEqual(error["error"], "offer_changed")
+        self.assertEqual(self.call("GET", "me/bookings", "customer"), [])
+        self.call(
+            "POST",
+            base + "/bookings",
+            "other",
+            {**payload, "offer_token": error["offer"]["token"]},
+            409,
+        )

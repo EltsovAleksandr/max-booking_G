@@ -75,6 +75,7 @@ class TimezoneIn(Input):
 
 class AssignmentIn(Input):
     service_id: Positive
+    is_active: StrictBool = True
 
 
 class WeeklyItem(Input):
@@ -115,6 +116,7 @@ class BookingIn(TimestampInput):
     client_name: str
     client_phone: str | None = None
     operation_id: ID
+    offer_token: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
 class CancelIn(Input):
@@ -152,7 +154,13 @@ def create_app(
 
     @app.exception_handler(CoreError)
     async def domain_error(request: Request, exc: CoreError):
-        return JSONResponse(status_code=exc.status, content={"error": exc.code})
+        return JSONResponse(
+            status_code=exc.status,
+            content={
+                "error": exc.code,
+                **({"offer": exc.offer} if exc.offer is not None else {}),
+            },
+        )
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):
@@ -262,7 +270,9 @@ def create_app(
         body: AssignmentIn,
         user: int = Depends(actor),
     ):
-        core.assign(user, org, staff_id, body.service_id, clock())
+        core.assign(
+            user, org, staff_id, body.service_id, clock(), is_active=body.is_active
+        )
         return {"ok": True}
 
     @app.get("/api/v2/organizations/{org}/staff/{staff_id}/schedule")
@@ -319,7 +329,7 @@ def create_app(
         day: date,
         user: int = Depends(actor),
     ):
-        return core.availability(user, org, staff_id, service_id, day, clock())
+        return core.availability_offer(user, org, staff_id, service_id, day, clock())
 
     @app.post("/api/v2/organizations/{org}/bookings", status_code=201)
     def booking(org: ResourceID, body: BookingIn, user: int = Depends(actor)):
@@ -333,6 +343,7 @@ def create_app(
             body.client_phone,
             body.operation_id,
             clock(),
+            offer_token=body.offer_token,
         )
         return JSONResponse(
             status_code=200 if result["replayed"] else 201, content=result

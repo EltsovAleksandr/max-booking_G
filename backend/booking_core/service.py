@@ -28,9 +28,9 @@ from .time_rules import (
 
 
 class CoreError(Exception):
-    def __init__(self, status: int, code: str):
+    def __init__(self, status: int, code: str, *, offer: dict | None = None):
         super().__init__(code)
-        self.status, self.code = status, code
+        self.status, self.code, self.offer = status, code, offer
 
 
 def require(condition: bool, code: str = "invalid_input", status: int = 422) -> None:
@@ -222,6 +222,40 @@ class BookingCore:
             )
         )
 
+    def _bump_offer(self, c, org, now):
+        # A separate revision: bookings and scheduling do not invalidate a price quote.
+        c.execute(
+            update(m.org_settings)
+            .where(m.org_settings.c.organization_id == org)
+            .values(offer_version=m.org_settings.c.offer_version + 1, updated_at=now)
+        )
+
+    def _offer(self, c, actor, o, staff_id, service_id):
+        org = o["id"]
+        require(o["is_active"], "not_found", 404)
+        staff = self._staff(c, org, staff_id)
+        svc = self._assignment(c, org, staff_id, service_id)
+        revision = c.execute(
+            select(m.org_settings.c.offer_version).where(
+                m.org_settings.c.organization_id == org
+            )
+        ).scalar_one()
+        terms = {
+            "organization_id": org,
+            "organization_name": o["name"],
+            "timezone": o["timezone"],
+            "staff_id": staff_id,
+            "staff_name": staff["display_name"],
+            "service_id": service_id,
+            "service_name": svc["name"],
+            "duration_minutes": svc["duration_minutes"],
+            "price_kopecks": str(svc["price_kopecks"]),
+        }
+        # This is an optimistic precondition, not an authorization credential.
+        # All values are recomputed by the server under the organization lock.
+        terms["token"] = fingerprint({"actor": actor, "revision": revision, **terms})
+        return svc, terms
+
     def create_organization(self, actor: int, name: str, tz: str, now: datetime) -> int:
         now = instant(now)
         timezone(tz)
@@ -339,6 +373,7 @@ class BookingCore:
                 )
             )
             self._bump_schedule(c, org, now)
+            self._bump_offer(c, org, now)
             self._audit(
                 c,
                 org,
@@ -386,6 +421,7 @@ class BookingCore:
                 )
             )
             self._bump_schedule(c, org, now)
+            self._bump_offer(c, org, now)
             self._audit(
                 c, org, actor, "staff.edited", staff_id, {"is_active": is_active}, now
             )
@@ -405,6 +441,7 @@ class BookingCore:
                 .values(is_active=is_active, updated_at=now)
             )
             self._bump_schedule(c, org, now)
+            self._bump_offer(c, org, now)
             self._audit(
                 c,
                 org,
@@ -415,8 +452,9 @@ class BookingCore:
                 now,
             )
 
-    def assign(self, actor, org, staff_id, service_id, now):
+    def assign(self, actor, org, staff_id, service_id, now, *, is_active=True):
         now = instant(now)
+        require(type(is_active) is bool)
         with self.transaction() as c:
             self._manage(c, actor, org)
             self._staff(c, org, staff_id)
@@ -429,7 +467,9 @@ class BookingCore:
                     m.assignments.c.service_id == service_id,
                 ),
             )
-            if existing and existing["is_active"]:
+            if existing and existing["is_active"] == is_active:
+                return
+            if not existing and not is_active:
                 return
             if existing:
                 c.execute(
@@ -439,7 +479,7 @@ class BookingCore:
                         m.assignments.c.staff_id == staff_id,
                         m.assignments.c.service_id == service_id,
                     )
-                    .values(is_active=True, updated_at=now)
+                    .values(is_active=is_active, updated_at=now)
                 )
             else:
                 c.execute(
@@ -447,15 +487,18 @@ class BookingCore:
                         organization_id=org,
                         staff_id=staff_id,
                         service_id=service_id,
+                        is_active=is_active,
                         created_at=now,
                         updated_at=now,
                     )
                 )
+            self._bump_schedule(c, org, now)
+            self._bump_offer(c, org, now)
             self._audit(
                 c,
                 org,
                 actor,
-                "service.assigned",
+                "service.assigned" if is_active else "service.unassigned",
                 staff_id,
                 {"service_id": service_id},
                 now,
@@ -765,6 +808,7 @@ class BookingCore:
                 .values(timezone=tz, updated_at=now)
             )
             self._bump_schedule(c, org, now)
+            self._bump_offer(c, org, now)
             self._audit(
                 c,
                 org,
@@ -858,23 +902,23 @@ class BookingCore:
                 ),
             }
 
-    def availability(self, actor, org, staff_id, service_id, day, now):
+    def availability_offer(self, actor, org, staff_id, service_id, day, now):
         now = instant(now)
         require(type(day) is date)
         with self.transaction() as c:
             self._actor(c, actor)
             o = self._org(c, org)
-            svc = self._assignment(c, org, staff_id, service_id)
+            svc, terms = self._offer(c, actor, o, staff_id, service_id)
             tz = timezone(o["timezone"])
             if (
                 not now.astimezone(tz).date()
                 <= day
                 <= now.astimezone(tz).date() + timedelta(days=30)
             ):
-                return []
+                return {"offer": terms, "starts": []}
             work = self._working(c, org, staff_id, day, tz)
             if not work:
-                return []
+                return {"offer": terms, "starts": []}
             busy = rows(
                 c,
                 select(m.bookings.c.starts_at, m.bookings.c.ends_at).where(
@@ -885,7 +929,7 @@ class BookingCore:
                     m.bookings.c.ends_at > work[0][0],
                 ),
             )
-            return free_starts(
+            starts = free_starts(
                 day,
                 tz,
                 now,
@@ -893,6 +937,18 @@ class BookingCore:
                 work,
                 [(r["starts_at"], r["ends_at"]) for r in busy],
             )
+            return {"offer": terms, "starts": starts}
+
+    def availability(self, actor, org, staff_id, service_id, day, now):
+        return self.availability_offer(actor, org, staff_id, service_id, day, now)[
+            "starts"
+        ]
+
+    def offer_for(self, actor, org, staff_id, service_id):
+        with self.transaction() as c:
+            self._actor(c, actor)
+            o = self._org(c, org)
+            return self._offer(c, actor, o, staff_id, service_id)[1]
 
     def _validate_slot(self, c, o, staff_id, start, duration, now):
         tz = timezone(o["timezone"])
@@ -1009,10 +1065,27 @@ class BookingCore:
         return b
 
     def create_booking(
-        self, actor, org, staff_id, service_id, start, name, phone, key, now
+        self,
+        actor,
+        org,
+        staff_id,
+        service_id,
+        start,
+        name,
+        phone,
+        key,
+        now,
+        *,
+        offer_token,
     ):
         start, now = instant(start), instant(now)
         name = nonblank(name)
+        require(
+            isinstance(offer_token, str)
+            and len(offer_token) == 64
+            and all(ch in "0123456789abcdef" for ch in offer_token),
+            "invalid_offer",
+        )
         require(phone is None or (isinstance(phone, str) and "\x00" not in phone))
         phone = phone.strip() or None if phone is not None else None
         fp = fingerprint(
@@ -1023,17 +1096,25 @@ class BookingCore:
                 "start": start.isoformat(),
                 "name": name,
                 "phone": phone,
+                "offer": offer_token,
             }
         )
         with self.transaction() as c:
             self._actor(c, actor)
-            o = self._org(c, org, write=True)
+            o = self._org(c, org, write=True, active=False)
             prev = self._op(c, org, actor, key, fp)
             if prev:
                 b = self._booking(c, org, prev["booking_id"])
                 require(b["client_profile_id"] == actor, "not_found", 404)
                 return {**public_booking(b), "replayed": True}
-            svc = self._assignment(c, org, staff_id, service_id)
+            try:
+                svc, offer = self._offer(c, actor, o, staff_id, service_id)
+            except CoreError as exc:
+                if exc.code == "not_found":
+                    raise CoreError(409, "offer_unavailable") from None
+                raise
+            if offer["token"] != offer_token:
+                raise CoreError(409, "offer_changed", offer=offer)
             end = self._validate_slot(
                 c, o, staff_id, start, svc["duration_minutes"], now
             )
