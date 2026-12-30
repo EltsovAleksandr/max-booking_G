@@ -94,6 +94,10 @@ Native smoke: реальный локальный Uvicorn+Caddy, временн�
 | Обновление/rollback | policy tests и native restart проверены; actual image switch/rollback и Compose persistence ещё НЕ испытаны |
 | Измерения | native 25 последовательных GET каталога: в одном прогоне около 1,21 мс среднее; **не** VPS benchmark. RAM/CPU/образ/build/контейнеры не измерены, Docker недоступен. |
 
+### Дополнительная проверка опубликованной версии
+
+После `git push` отдельно клонирован опубликованный код `ee06675507284faf7d02b38496b962c15285ce91`, дерево `91465c5ffd5361133c2a6869469df8915aae2574`. На Mac заново прошли 526 календарных и 105 основных тестов, 4 PG live skipped (exit 0), native Caddy HTTP/HTTPS, backup/restore, сохранение сессии и записи после restart, лог privacy, обе Compose-конфигурации exit 0. На облачном Linux x86_64 (Python 3.12.16, SQLite 3.55.0) **реально установлен** весь runtime lock с `--require-hashes --only-binary=:all:`. Официальный Caddy 2.10.2 linux_amd64 tarball проверен по SHA-512 из release checksums. Native smoke exit 0, 15/15 staging tests exit 0, полный повтор 526 календарных +105 основных, 4 live skipped, exit 0. 25 последовательных GET каталога: среднее 2,25 мс (локальные синтетические данные, не VPS benchmark). На Linux нет `docker`, `dockerd`, `podman` и Docker socket; фактическая сборка/контейнерный запуск/rollback по-прежнему не проверены. Не выдавать native Linux за Docker.
+
 ### VPS (оценки, не измерения)
 
 | Конфигурация | Оценка до измерений |

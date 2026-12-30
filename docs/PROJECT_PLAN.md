@@ -758,6 +758,8 @@
 
 **Проверки:** исходные 616 успешно + 4 PG live skipped. Кандидат 526 календарных +105 основных (15 новых) =631 успешно, 4 PG live skipped; реальные native HTTP/TLS Caddy + Uvicorn, синтетическая запись, restart, backup/restore, privacy canaries; Compose config exit 0, два Caddy validate exit 0, OCI multiarch manifests и хешированные wheels для amd64/arm64. Docker Desktop на Mac не запустился, daemon недоступен; контейнерная сборка, запуск, фактический image rollback, PG и VPS-метрики НЕ проверены. Не объявлять развёртывание готовым.
 
+**Дополнительная опубликованная проверка:** Mac и облачный Linux x86_64: по 631 успешному тесту, 4 PG live skipped, реальный native Caddy/FastAPI HTTP/HTTPS, backup/restore/restart; Linux runtime lock установлен с проверкой SHA-256. В облаке Docker CLI/daemon/socket отсутствуют. Подробнее в STAGING_DEPLOYMENT.md.
+
 **Статус:** кандидат на независимый аудит, фактическая Docker-приёмка заблокирована. Следующий шаг — Codex запустить `python -m scripts.staging_smoke --compose` в изолированном Docker, сверить безопасность и ресурсы, затем согласовать закрытый запуск; не merge и не production без приёмки. Не покупаем VPS и не публикуем приложение.
 
 ## 10. Открытые вопросы
