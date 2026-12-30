@@ -61,6 +61,29 @@ def catalog(conn, schema, tables=None):
             for r in conn.execute(text(query), {"s": schema})
             if tables is None or r[0] in tables
         ]
+    if tables is None:
+        result["functions"] = [
+            tuple(_normalize(v, schema) for v in r)
+            for r in conn.execute(
+                text("""
+          SELECT p.proname,pg_get_function_identity_arguments(p.oid),p.prosecdef,
+            pg_get_userbyid(p.proowner),coalesce(p.proacl::text,''),pg_get_functiondef(p.oid)
+          FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+          WHERE n.nspname=:s ORDER BY p.proname,pg_get_function_identity_arguments(p.oid)
+        """),
+                {"s": schema},
+            )
+        ]
+        result["views"] = [
+            tuple(_normalize(v, schema) for v in r)
+            for r in conn.execute(
+                text("""
+          SELECT c.relname,pg_get_viewdef(c.oid,true) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+          WHERE n.nspname=:s AND c.relkind='v' ORDER BY c.relname
+        """),
+                {"s": schema},
+            )
+        ]
     return result
 
 
@@ -93,3 +116,25 @@ def acl_snapshot(conn, schema):
         {"s": schema},
     )
     return [tuple(r) for r in rows]
+
+
+def sequence_snapshot(conn, schema):
+    names = (
+        conn.execute(
+            text(
+                "select sequencename from pg_sequences where schemaname=:s order by sequencename"
+            ),
+            {"s": schema},
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        (
+            name,
+            *conn.exec_driver_sql(
+                f'SELECT last_value,is_called FROM "{schema}"."{name}"'
+            ).one(),
+        )
+        for name in names
+    ]

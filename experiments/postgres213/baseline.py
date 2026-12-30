@@ -5,7 +5,7 @@ import argparse
 import json
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from sqlalchemy import select, insert, update, delete, text
+from sqlalchemy import select, insert, update, delete
 from sqlalchemy.exc import IntegrityError
 from backend.booking_core import schema as m
 from backend.booking_core.audit_database import create_test_schema
@@ -30,7 +30,7 @@ def fixture(eng):
             m.channels,
             profile_id=client,
             channel="max",
-            external_user_id="synthetic-client",
+            external_user_id=f"synthetic-client-{client}",
         )
     org = core.create_organization(
         owner, "Synthetic organization", "Europe/Moscow", NOW

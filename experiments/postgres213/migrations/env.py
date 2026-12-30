@@ -5,6 +5,9 @@ from experiments.postgres213.guard import engine, target, MIGRATOR, GuardError
 
 if context.is_offline_mode():
     raise GuardError("Offline migration is prohibited: verify the actual database")
+cmd = getattr(context.config.cmd_opts, "cmd", None)
+if cmd and getattr(cmd[0], "__name__", "") == "stamp":
+    raise GuardError("Stamp cannot substitute for real experimental DDL")
 t, _ = target(MIGRATOR)
 eng = engine(MIGRATOR)
 try:

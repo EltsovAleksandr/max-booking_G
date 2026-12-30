@@ -128,7 +128,7 @@ def admin(d, data, database="booking_test", *, bootstrap=False):
 def ready(d, data):
     for _ in range(90):
         try:
-            with admin(d, data, bootstrap=True) as conn:
+            with admin(d, data, bootstrap=True):
                 return
         except (psycopg.OperationalError, subprocess.CalledProcessError):
             time.sleep(1)
@@ -151,6 +151,27 @@ def start(path, *, empty=False):
         },
     }
     d = docker()
+    existing = command(
+        d, "volume", "ls", "--format", "{{.Name}}", capture_output=True, text=True
+    ).stdout.splitlines()
+    if data["volume"] in existing:
+        raise ValueError("Refuse to reuse any existing volume")
+    command(
+        d,
+        "volume",
+        "create",
+        "--label",
+        f"{LABEL}={inst}",
+        data["volume"],
+        stdout=subprocess.DEVNULL,
+    )
+    volume = json.loads(
+        command(
+            d, "volume", "inspect", data["volume"], capture_output=True, text=True
+        ).stdout
+    )[0]
+    if volume.get("Labels", {}).get(LABEL) != inst:
+        raise ValueError("New volume marker mismatch")
     private_write(
         path / "docker.env",
         f"POSTGRES_USER={ADMIN}\nPOSTGRES_DB=booking_test\nPOSTGRES_PASSWORD={data['admin_pw']}\n",
@@ -177,6 +198,8 @@ def start(path, *, empty=False):
         "--health-retries",
         "60",
         "postgres:17.12",
+        "-c",
+        "max_connections=160",
         capture_output=True,
         text=True,
     )
@@ -203,7 +226,7 @@ def start(path, *, empty=False):
         c.execute(
             "GRANT CONNECT ON DATABASE booking_test TO tp213_migrator,tp213_app,booking_migrator"
         )
-        c.execute("GRANT CREATE ON DATABASE booking_test TO booking_migrator")
+        c.execute("GRANT CREATE,TEMPORARY ON DATABASE booking_test TO booking_migrator")
         c.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
         c.execute(
             "GRANT USAGE ON SCHEMA public TO tp213_migrator,tp213_app,booking_migrator"
@@ -227,7 +250,7 @@ def start(path, *, empty=False):
         c.execute("CREATE DATABASE booking_dev")
     with admin(d, data, "booking_dev", bootstrap=True) as c:
         c.execute("CREATE EXTENSION btree_gist WITH SCHEMA public")
-        c.execute("GRANT CONNECT ON DATABASE booking_dev TO booking_migrator")
+        c.execute("GRANT CONNECT,TEMPORARY ON DATABASE booking_dev TO booking_migrator")
         c.execute("GRANT USAGE,CREATE ON SCHEMA public TO booking_migrator")
         c.execute("REVOKE CONNECT ON DATABASE booking_dev FROM PUBLIC")
     if not empty:
@@ -235,7 +258,7 @@ def start(path, *, empty=False):
     print("New isolated PostgreSQL 17.12:", name, "loopback", port(d, data), flush=True)
 
 
-def write_env(path, d, data, run):
+def write_env(path, d, data, run, *, replace=False):
     values = dict(
         TP213_ENABLE="1",
         TP213_INSTANCE=data["instance"],
@@ -253,9 +276,13 @@ def write_env(path, d, data, run):
         PG_MIGRATOR_PASSWORD=data["legacy_pw"],
     )
     file = path / f"run-{run}.env"
-    private_write(
-        file, "".join(f"export {k}={shlex.quote(v)}\n" for k, v in values.items())
-    )
+    contents = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in values.items())
+    if replace:
+        tmp = path / f".run-{run}-{secrets.token_hex(8)}.env"
+        private_write(tmp, contents)
+        os.replace(tmp, file)
+    else:
+        private_write(file, contents)
     print("Environment file:", file, flush=True)
     return file
 
@@ -354,6 +381,12 @@ def restore(source, path, run):
             or c.execute(
                 "select count(*) from pg_namespace where nspname=%s", (schema,)
             ).fetchone()[0]
+            or c.execute(
+                "select count(*) from pg_namespace where nspname NOT IN ('pg_catalog','information_schema','public','tp213_control') and nspname NOT LIKE 'pg_%'"
+            ).fetchone()[0]
+            or c.execute(
+                "select count(*) from pg_tables where schemaname='public'"
+            ).fetchone()[0]
         ):
             raise ValueError("Restore target must be new and empty")
     with open(dump, "rb") as f:
@@ -381,6 +414,28 @@ def restore(source, path, run):
     return write_env(path, d, data, run)
 
 
+def restart(path):
+    enabled()
+    data = load(path)
+    d = docker()
+    verify_container(d, data)
+    command(d, "restart", data["id"], stdout=subprocess.DEVNULL)
+    ready(d, data)
+    with admin(d, data) as c:
+        runs = [
+            r[0] for r in c.execute("SELECT run_id FROM tp213_control.runs").fetchall()
+        ]
+    for run in runs:
+        write_env(path, d, data, run, replace=True)
+    print(
+        "Restarted and marker verified:",
+        data["name"],
+        "loopback",
+        port(d, data),
+        flush=True,
+    )
+
+
 def stop(path):
     enabled()
     data = load(path)
@@ -392,7 +447,9 @@ def stop(path):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("action", choices=("start", "allocate", "backup", "restore", "stop"))
+    p.add_argument(
+        "action", choices=("start", "allocate", "backup", "restore", "restart", "stop")
+    )
     p.add_argument("path", type=Path)
     p.add_argument("--empty", action="store_true")
     p.add_argument("--disposable", action="store_true")
@@ -409,6 +466,8 @@ def main():
         if not a.source:
             p.error("--source required")
         restore(a.source, a.path, a.run or "")
+    elif a.action == "restart":
+        restart(a.path)
     else:
         stop(a.path)
 

@@ -94,6 +94,11 @@ def verify_cursor(cur, t: Target, *, require_disposable=False):
     if any(cur.fetchone()):
         raise GuardError("Experiment role has unexpected elevated privileges")
     cur.execute(
+        "SELECT EXISTS(SELECT 1 FROM pg_auth_members WHERE member=(SELECT oid FROM pg_roles WHERE rolname=current_user))"
+    )
+    if cur.fetchone()[0]:
+        raise GuardError("Experiment login must not inherit other roles")
+    cur.execute(
         "SELECT pg_has_role(current_user,%s,'MEMBER'), has_schema_privilege(current_user,%s,'CREATE')",
         (MIGRATOR, t.schema),
     )
@@ -129,4 +134,5 @@ def engine(role: str, env=None, *, disposable=False) -> Engine:
             conn.close()
             raise
 
+    eng._tp213_target = t  # internal fixture marker; actual DB verified per connection
     return eng
