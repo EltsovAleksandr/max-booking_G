@@ -1,0 +1,110 @@
+# Закрытый staging TIMEPOLIS · 2.11
+
+**Кандидат на независимый аудит.** Только SQLite MVP, синтетические данные, один backend, бот по умолчанию не запускается. Не production; не открывать порты наружу. `docker-compose.yml` разработки и PostgreSQL/Alembic не изменены.
+
+## Архитектура
+
+```
+браузер владельца -> SSH tunnel -> 127.0.0.1:18080 (или :18443 TLS)
+                                   Caddy reverse proxy
+                                        | private network
+                                      FastAPI (1 worker, UID 10001)
+                                        | /data/booking.sqlite3 (named volume)
+                   optional bot (1 polling, volume lock, outbound network)
+                   optional PostgreSQL 17.12 (isolated pg-private, no host ports)
+```
+
+Нет backend-порта на хосте. Только loopback-порты proxy; SSH tunnel — граница закрытого доступа, firewall VPS должен запрещать внешний доступ к этим портам. Бот имеет отдельную сеть исходящего трафика только при явной активации. PG не подключается к SQLite или backend. По умолчанию `backend`, `proxy`; именованные volumes привязаны к имени проекта Compose, не используются volumes разработки. Один процесс и одна polling-реплика; `flock` в общем volume блокирует вторую polling-реплику в рамках того же volume (не между разными серверами). SQLite конкуренция и текущие фиксированные `slots` — ограничение.
+
+Dockerfile копирует только runtime-файлы (не desktop/experiments/миграции/тесты, `.env`, виртуальное окружение и SQLite), UID/GID 10001, read-only rootfs и tmpfs, init process, log rotation `local` 10m × 3. Python 3.12 official multiarch OCI index digest, Caddy 2.10.2 и PostgreSQL 17.12 также зафиксированы. Для Linux amd64/arm64 заранее скачаны все 20 runtime-пакетов с CPython 3.12 wheels, SHA-256 lock и `--require-hashes --only-binary=:all:`. Наличие manifests и wheel packages подтверждено; реальная сборка образа до независимого Docker-теста не подтверждена. Потребуется контроль обновлений образов/зависимостей и скан безопасности; старый digest не следует использовать бесконечно.
+
+## Владельцу: пошаговый запуск после независимого аудита
+
+1. Подготовить Linux VPS **только после согласования** и настроить ключевой SSH-доступ и firewall. Никаких внешних портов 18080/18443/8000/5432. Установить Docker Engine и Compose plugin по [официальной инструкции](https://docs.docker.com/engine/install/) (поддерживаемая версия ОС, нужная архитектура). Python 3.12 и Git нужны для локального release helper; только доверенный checkout. Проверить `docker version`, `docker compose version`, `docker info`. Не использовать удалённый Docker context, не запускать на существующих volumes.
+2. На VPS клонировать разрешённый репозиторий и получить проверенный SHA после аудита. До merge — тестировать лишь отдельную ветку. `git status --short` должен быть пуст, `git rev-parse HEAD` совпадает с согласованным SHA. Не копировать старую `.env` или локальную SQLite.
+3. Из корня создать новый файл **один раз**; используйте уникальные случайные секреты, не присылайте их в чат. Пример генерации без вывода секретов:
+
+```sh
+umask 077
+python3 - <<'PY'
+import secrets
+from pathlib import Path
+src = Path('.env.staging.example').read_text()
+src = src.replace('SESSION_SECRET=\n', 'SESSION_SECRET='+secrets.token_hex(32)+'\n')
+src = src.replace('STAGING_PG_PASSWORD=\n', 'STAGING_PG_PASSWORD='+secrets.token_hex(32)+'\n')
+with Path('.env.staging').open('x') as out:
+    out.write(src)
+PY
+chmod 600 .env.staging
+```
+
+Файл `.env.staging` игнорируется Git. `SESSION_SECRET` — 256 бит случайных hex; при смене существующие сессии прекращают действие. `ALLOW_DEBUG_LOGIN=0`, `BOOKING_DESKTOP_PREVIEW=0`, `STAGING_ENV=staging` обязательны. Ссылка `MINIAPP_URL` только HTTPS, без credentials/query/fragment. По умолчанию `.test`, не реальный MAX адрес. `BOT_TOKEN` оставьте пустым. При пустом токене MVP обслуживает статику, health и открытый каталог за закрытой границей доступа, но не может провести реальный вход MAX. Реальный бот включать только после независимой проверки MAX auth/API и отдельного решения; не используйте рабочий токен для smoke.
+4. Проверить конфигурацию и запустить именно новый проект. Команда `check` не выводит значения переменных. `deploy` требует чистый checkout, точный SHA, локальный Docker socket, отсутствие polling, валидную конфигурацию. При первом запуске БД создаётся в новом volume, не в рабочей папке. Образ получает tag/revision SHA. Процесс обновления и ограничения — [DEPLOYMENT_ROLLBACK](DEPLOYMENT_ROLLBACK.md).
+
+```sh
+SHA=$(git rev-parse HEAD)
+python3 -m scripts.staging_release check --env-file .env.staging --sha "$SHA"
+python3 -m scripts.staging_release deploy --env-file .env.staging --sha "$SHA"
+STAGING_IMAGE_REF="$SHA" docker compose --env-file .env.staging -f docker-compose.staging.yml ps
+curl --fail http://127.0.0.1:18080/health
+```
+
+Если проверка не проходит, остановиться, сохранить volumes и безопасные диагностические сообщения. Не выполнять `down -v`, не включать debug. Владелец Linux должен проверить реальный Compose smoke ниже прежде, чем доверять запуску.
+5. На Mac открыть SSH tunnel (`<user>@<host>` — пример заполнителей, не команда для подключения к неизвестному серверу):
+
+```sh
+ssh -N -L 18080:127.0.0.1:18080 '<user>@<host>'
+```
+
+Открыть `http://localhost:18080/`; внешнего публичного доступа нет. HTTP только внутри loopback/зашифрованного SSH tunnel; не переносить raw HTTP на внешний интерфейс. Не использовать реальные личные данные. Для защищённого автономного теста TLS: в .env.staging `STAGING_PROXY_FILE=Caddyfile.tls`, сохранить порт 18443; пример использует `staging.example.test`, локальный CA, перенаправление HTTP на HTTPS; не настраивать публичный DNS, не получать ACME сертификат. Получить **только публичный корневой сертификат** через явную команду после запуска (не приватный ключ):
+
+```sh
+STAGING_IMAGE_REF="$SHA" docker compose --env-file .env.staging -f docker-compose.staging.yml exec -T proxy cat /data/caddy/pki/authorities/local/root.crt > staging-test-root.crt
+curl --cacert staging-test-root.crt --resolve staging.example.test:18443:127.0.0.1 https://staging.example.test:18443/health
+```
+
+При использовании TLS через VPS нужен также SSH tunnel на 18443 и передача публичного CA по доверенному SSH. Не устанавливать тестовый CA глобально в доверенные корни устройства; curl проверяет его только в данном запросе. Native тест адаптировал адрес к localhost и случайным loopback-портам, не меняя системное доверие. Настоящий HTTPS-домен, firewall, SSL/TLS и MAX partner integration — после согласования; ни публичного домена, ни сертификата ACME сейчас нет. Caddy поддерживает WebSocket и streaming proxy; backend ещё не реализует соответствующие API, проверка этих протоколов отложена.
+6. Остановить тестовый контур штатно, без удаления volume: `STAGING_IMAGE_REF="$SHA" docker compose --env-file .env.staging -f docker-compose.staging.yml stop`. Обновление и backup описаны отдельно. `/live` проверяет процесс, `/ready` — существующий SQLite, доступность данных и краткий `BEGIN IMMEDIATE`, `/health` proxy проверяет ready; healthcheck process+ready, proxy `/_proxy_health` только процесс. `/live`, `/ready`, `/desktop`, `/docs`, `/redoc`, `/openapi.json` не доступны через proxy. Не доверяем входящему Host (HTTP только localhost/127.0.0.1), backend `proxy_headers=False`, нет доверия forwarded данным. Ограничение тела 1 MB, connect/header timeouts, `no-store`, `no-referrer`, без заголовков, которые бы необоснованно блокировали iframe MAX. Caddy access/runtime logs отключены для приватности; backend пишет JSON UTC, фиксированный тип запроса, request_id, HTTP статус, duration_ms, error_id без URI, тела, headers и токенов. Docker inspection доступен администратору и **может раскрыть env**, поэтому доверять только владельцу VPS; для production перейти на полноценное хранилище секретов/file-based secrets. Не публиковать `docker compose config` без `--quiet`.
+
+## Реальные испытания (запускать только на изолированном окружении)
+
+```sh
+python -m unittest -v
+python -m unittest discover -s experiments/calendar -t .
+python -m scripts.staging_smoke --native-caddy /path/to/verified/caddy
+python -m scripts.staging_smoke --compose
+```
+
+Native smoke: реальный локальный Uvicorn+Caddy, временный каталог, HTTPS с доверенным только процессу CA, синтетические MAX-подписи, UI assets/API/booking/restart, backup/restore, отрицательные запросы, log canaries. **Не Docker-тест.** Docker smoke строго локальный daemon, уникальный проект/образ и случайные loopback-порты, создаёт только синтетические записи, переключает два образа с одинаковым исходником, но разными метками (это проверка переключения версии, не схемы), проверяет restart, backup/restore, debug, Host/размер, права процесса и отсутствие canaries. Останавливает свой контур, сохраняет volumes; не удаляет другие проекты и не отправляет сообщения MAX. После завершения вручную проверить `docker compose ps`, image size / `docker stats`, результат и место на диске. Если Docker-тест упал, не маскировать ошибку, сохранить статус. Для отдельной будущей проверки `pg-prep` — только новый проект, пароль и новые volumes, `docker compose --profile pg-prep up -d postgres`; это не Alembic и не рабочая PG-схема.
+
+## Приёмка 30.12.2026
+
+| Проверка | Факт |
+|---|---|
+| База main | c509ecd1078b2dc62cff68603b29075129382d2f, PR #7 объединён |
+| Среда | macOS 27.0.1 arm64, Python 3.12.10, SQLite 3.49.1, FastAPI 0.170.4, SQLAlchemy 2.0.59, Uvicorn 0.58.0 |
+| Docker CLI | 29.10.1, Compose v5.8.1; `config --quiet` обычный и polling+pg-prep: exit 0 |
+| Daemon / build / containers | `docker info` exit 1, docker.sock отсутствует. `open -a Docker`, открытие app bundle и `docker desktop start --timeout 60` не запустили Desktop (LS errors). Compose smoke exit 1 на daemon preflight: ни образов, ни контейнеров не было. |
+| OCI + зависимости | официальные index manifests amd64+arm64 для всех трёх базовых образов, `pip download --require-hashes` для обеих архитектур exit 0, не сборка |
+| Caddy | 2.10.2 официальный mac arm64 tarball, SHA-256 совпал с release checksum, обе конфигурации `validate`: exit 0 |
+| Native HTTP/TLS | успешно: assets, 200/401/403/404/409/413/421, подписанная синтетическая сессия, запись, 308 и проверка CA, трафик loopback, не публичный MAX |
+| Native persistence/backup | SIGTERM+restart, сохранение записи и прежнего session token, WAL online backup/restore и checksum, concurrent writer, отказ при порче backup |
+| Native негативные | debug=1/несуществующий каталог/невалидный секрет/polling без opt-in отказ до подключения; приватные значения в логах не найдены |
+| Unit/regressions | baseline 526 календарных +90 основных, 4 PG skipped; кандидат 526 +105 основных (15 новых), 4 PG skipped; 631 OK, exit 0 |
+| Обновление/rollback | policy tests и native restart проверены; actual image switch/rollback и Compose persistence ещё НЕ испытаны |
+| Измерения | native 25 последовательных GET каталога: в одном прогоне около 1,21 мс среднее; **не** VPS benchmark. RAM/CPU/образ/build/контейнеры не измерены, Docker недоступен. |
+
+### VPS (оценки, не измерения)
+
+| Конфигурация | Оценка до измерений |
+|---|---|
+| 1 vCPU / 1 GB | Впритык даже для сборки и закрытого теста, не рекомендую как старт |
+| 2 vCPU / 2 GB | Возможный минимум закрытого MVP (SQLite + Caddy), после smoke и замеров |
+| 2 vCPU / 4 GB | Предпочтительный ориентир для небольшого пилота с будущим PG при подтверждённых замерах |
+| 4 vCPU / 8 GB | Резерв на рост, преждевременно без пилотных данных |
+
+Ни количество пользователей, ни реальная пропускная способность, ни production-ready не подтверждены. Свободное место на Mac в аудите около 43 GiB; лимиты Docker не доступны, точные ресурсы VPS неизвестны. Важнее измерить размер образов, RAM/CPU в простое и под нагрузкой, disk growth, p95 и ошибки при одновременных записях. После теста хранить объём/время/логи; PostgreSQL 17.12 и миграции испытать отдельно.
+
+## Проект CI (только предложение, не workflow)
+
+На PR: python3.12, установка зависимостей тестов, оба unit suite; Compose `config --quiet` с новым synthetic env; validate Caddy configs, build amd64 и arm64 на соответствующих runners (либо QEMU с явной отметкой), scan lock/SBOM и секреты, smoke в уникальном project/volumes, разбор логов и публикация только обезличенного отчёта. Никаких GitHub Secrets, registry push или auto-deploy. Runner обязательно с Docker, временными volumes; очистка только своих тестовых ресурсов после ревью (не `down -v` штатного staging). Отдельно проверить `MAX initData`, ACL тестовых профилей, reverse proxy, bot API, PostgreSQL, реальные ресурсы и QR/miniapp запуск. До этого staging не допускать к реальным пользователям.

@@ -3,6 +3,10 @@
 Новые записи добавляются сверху при паузе или передаче работы. Здесь фиксируем, где продолжить; решения и дорожная карта остаются в [PROJECT_PLAN.md](PROJECT_PLAN.md).
 
 
+## 30 декабря 2026 · CHANGE-052 · этап 2.11
+
+Ветка `feature/2.11-staging-infrastructure`, проверенная база main `c509ecd1078b2dc62cff68603b29075129382d2f`; кандидат в текущем коммите (SHA фиксируется Git). [Аудит и план staging](STAGING_DEPLOYMENT.md), [backup](BACKUP_RESTORE.md), [rollback](DEPLOYMENT_ROLLBACK.md). 526 календарных +105 основных =631 успешно, 4 PG Live skipped; native HTTP/TLS, Caddy config, SQLite backup/restore/restart, synthetic auth и privacy tests прошли. Compose config и multiarch manifests/wheels проверены; daemon Docker Desktop недоступен, реальная контейнерная сборка/запуск/откат/ресурсы и PG не испытаны. PR для независимого аудита, не merge. MacBook импорт и iPhone sync подтверждены владельцем, уведомления и подписка CRM — пока нет; 2.10.6–2.10.8 в плане. Следующий шаг Codex: полный smoke на рабочем Docker и решение по P0/P1 до закрытого пилота; без публичного развёртывания.
+
 ## 29 декабря 2026 · CHANGE-051
 
 Ветка feature/2.10.5-mobile-calendar, проверены e5356ac и дополнения к копированию ссылки. 526 календарных и 90 основных тестов успешно, 4 live пропущены. PR #7 ожидает объединения. Следующий шаг — ручной импорт 01_single_booking.ics в отдельный тестовый календарь. Проверка подписок остаётся открытой.

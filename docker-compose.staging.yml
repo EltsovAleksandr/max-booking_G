@@ -1,0 +1,115 @@
+name: timepolis-staging
+x-log: &logs
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+x-app: &app
+  image: timepolis-staging:${STAGING_IMAGE_REF:?set STAGING_IMAGE_REF}
+  build:
+    context: .
+    dockerfile: Dockerfile
+    args:
+      BOOKING_BUILD_SHA: ${STAGING_IMAGE_REF:?set STAGING_IMAGE_REF}
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 60s
+  read_only: true
+  tmpfs:
+    - /tmp:mode=1777,size=64m
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  environment:
+    STAGING_ENV: ${STAGING_ENV:?set STAGING_ENV}
+    SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET}
+    BOT_TOKEN: ${BOT_TOKEN:-}
+    MINIAPP_URL: ${MINIAPP_URL:?set MINIAPP_URL}
+    ALLOW_DEBUG_LOGIN: ${ALLOW_DEBUG_LOGIN:-0}
+    BOOKING_DESKTOP_PREVIEW: ${BOOKING_DESKTOP_PREVIEW:-0}
+    STAGING_BOT_ENABLED: ${STAGING_BOT_ENABLED:-0}
+    BOOKING_DB: /data/booking.sqlite3
+  volumes:
+    - sqlite-data:/data
+    - backups:/backups
+  logging: *logs
+services:
+  backend:
+    <<: *app
+    command: ["python", "-m", "backend.staging", "serve"]
+    networks: [private]
+    healthcheck:
+      test: ["CMD", "python", "-m", "backend.staging", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+  bot:
+    <<: *app
+    profiles: [polling]
+    command: ["python", "-m", "backend.staging", "poll"]
+    # No automatic restart of a misconfigured polling process; single replica.
+    restart: "no"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks: [outbound]
+    volumes:
+      - sqlite-data:/data
+  proxy:
+    image: caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${STAGING_HTTP_PORT:-18080}:8080"
+      - "127.0.0.1:${STAGING_HTTPS_PORT:-18443}:8443"
+    volumes:
+      - ./docker/staging/${STAGING_PROXY_FILE:-Caddyfile}:/etc/caddy/Caddyfile:ro
+      - proxy-data:/data
+      - proxy-config:/config
+    networks: [private, ingress]
+    logging: *logs
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/_proxy_health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+  postgres:
+    image: postgres:17.12@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+    profiles: [pg-prep]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: booking_staging
+      POSTGRES_USER: staging_admin
+      POSTGRES_PASSWORD: ${STAGING_PG_PASSWORD:-}
+    volumes:
+      - stage-pg:/var/lib/postgresql/data
+    networks: [pg-private]
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=\"$$POSTGRES_PASSWORD\" psql -h 127.0.0.1 -U staging_admin -d booking_staging -v ON_ERROR_STOP=1 -c 'SELECT 1;'"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+    logging: *logs
+networks:
+  private:
+    internal: true
+  ingress: {}
+  outbound: {}
+  pg-private:
+    internal: true
+volumes:
+  sqlite-data: {}
+  backups: {}
+  proxy-data: {}
+  proxy-config: {}
+  stage-pg: {}

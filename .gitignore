@@ -4,3 +4,9 @@ __pycache__/
 *.sqlite3*
 work/
 outputs/
+
+# Closed staging state (never commit secrets or backups).
+.env.staging
+.env.staging.*
+!.env.staging.example
+staging-backups/
