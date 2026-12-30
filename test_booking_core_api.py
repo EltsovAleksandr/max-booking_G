@@ -110,9 +110,12 @@ class BookingCoreAPITest(unittest.TestCase):
         org, staff, service, member = self.setup_catalog()
         base = f"organizations/{org}"
         self.assertIn(
-            org, [x["id"] for x in self.call("GET", "organizations", "customer")]
+            org,
+            [x["id"] for x in self.call("GET", "organizations", "customer")["items"]],
         )
-        self.assertFalse(self.call("GET", "organizations", "customer")[-1]["is_owner"])
+        self.assertFalse(
+            self.call("GET", "organizations", "customer")["items"][-1]["is_owner"]
+        )
         catalog = self.call("GET", base + "/catalog", "customer")
         self.assertEqual(
             catalog["assignments"], [{"staff_id": staff, "service_id": service}]
@@ -140,14 +143,16 @@ class BookingCoreAPITest(unittest.TestCase):
             b["id"],
         )
         self.assertEqual(
-            self.call("GET", base + "/calendar", "owner")[0]["id"], b["id"]
+            self.call("GET", base + "/calendar", "owner")["items"][0]["id"], b["id"]
         )
-        busy = self.call("GET", base + "/calendar", "master")[0]
+        busy = self.call("GET", base + "/calendar", "master")["items"][0]
         self.assertEqual(busy["label"], "Занято")
         self.assertNotIn("client_name", busy)
         self.assertNotIn("service_id", busy)
-        self.assertEqual(self.call("GET", "me/bookings", "customer")[0]["id"], b["id"])
-        card = self.call("GET", base + "/clients", "owner")[0]
+        self.assertEqual(
+            self.call("GET", "me/bookings", "customer")["items"][0]["id"], b["id"]
+        )
+        card = self.call("GET", base + "/clients", "owner")["items"][0]
         self.assertEqual(card["display_name"], "Synthetic customer")
         self.call("GET", base + "/clients", "master", code=403)
         self.call("GET", base + "/calendar", "other", code=403)
@@ -181,11 +186,12 @@ class BookingCoreAPITest(unittest.TestCase):
             )
             with TestClient(restarted) as client:
                 rs = client.get(
-                    "/api/v2/me/bookings", headers={"Authorization": "Bearer customer"}
+                    "/api/v2/me/bookings?view=history",
+                    headers={"Authorization": "Bearer customer"},
                 )
                 self.assertEqual(rs.status_code, 200)
-                self.assertEqual(rs.json()[0]["version"], 3)
-                self.assertEqual(rs.json()[0]["status"], "cancelled")
+                self.assertEqual(rs.json()["items"][0]["version"], 3)
+                self.assertEqual(rs.json()["items"][0]["status"], "cancelled")
         finally:
             another.dispose()
 
@@ -306,7 +312,7 @@ class BookingCoreAPITest(unittest.TestCase):
             (revised["price_kopecks"], revised["duration_minutes"]), ("310000", 90)
         )
         self.assertNotEqual(revised["token"], offer["token"])
-        self.assertEqual(len(self.call("GET", "me/bookings", "customer")), 1)
+        self.assertEqual(len(self.call("GET", "me/bookings", "customer")["items"]), 1)
         replay = self.call("POST", base + "/bookings", "customer", payload, 200)
         self.assertEqual(
             (
@@ -402,7 +408,7 @@ class BookingCoreAPITest(unittest.TestCase):
         self.call("PATCH", base + "/activity", json={"is_active": True})
         error = self.call("POST", base + "/bookings", "customer", payload, 409)
         self.assertEqual(error["error"], "offer_changed")
-        self.assertEqual(self.call("GET", "me/bookings", "customer"), [])
+        self.assertEqual(self.call("GET", "me/bookings", "customer")["items"], [])
         self.call(
             "POST",
             base + "/bookings",
@@ -410,3 +416,125 @@ class BookingCoreAPITest(unittest.TestCase):
             {**payload, "offer_token": error["offer"]["token"]},
             409,
         )
+
+    def test_timezone_change_invalidates_offer_even_without_workday(self):
+        org, staff, service, _ = self.setup_catalog()
+        base = f"organizations/{org}"
+        schedule = f"{base}/staff/{staff}/schedule"
+        v = self.call("GET", schedule)["version"]
+        self.call("PUT", schedule, json={"version": v, "intervals": []})
+        proposal = self.call(
+            "GET",
+            f"{base}/availability?staff_id={staff}&service_id={service}&day=2027-01-02",
+            "customer",
+        )
+        self.assertEqual(proposal["starts"], [])
+        self.call("PATCH", base + "/timezone", json={"timezone": "UTC"})
+        payload = {
+            "staff_id": staff,
+            "service_id": service,
+            "starts_at": "2027-01-02T09:00:00Z",
+            "client_name": "Synthetic",
+            "operation_id": "timezone",
+            "offer_token": proposal["offer"]["token"],
+        }
+        changed = self.call("POST", base + "/bookings", "customer", payload, 409)
+        self.assertEqual(changed["error"], "offer_changed")
+        self.assertEqual(changed["offer"]["timezone"], "UTC")
+
+    def test_move_options_use_original_snapshot_and_current_access(self):
+        org, staff, service, _ = self.setup_catalog()
+        base = f"organizations/{org}"
+        url = (
+            f"{base}/availability?staff_id={staff}&service_id={service}&day=2027-01-02"
+        )
+        result = self.call("GET", url, "customer")
+        payload = {
+            "staff_id": staff,
+            "service_id": service,
+            "starts_at": result["starts"][0],
+            "client_name": "Synthetic",
+            "operation_id": "original",
+            "offer_token": result["offer"]["token"],
+        }
+        booking = self.call("POST", base + "/bookings", "customer", payload, 201)
+        self.call(
+            "PUT",
+            f"{base}/services/{service}",
+            json={
+                "name": "New",
+                "duration_minutes": 120,
+                "price_kopecks": 999999,
+                "is_active": True,
+            },
+        )
+        options = f"{base}/bookings/{booking['id']}/reschedule-options?day=2027-01-02&version=1"
+        moves = self.call("GET", options, "customer")
+        self.assertEqual(
+            (moves["duration_minutes"], moves["price_kopecks"]), (60, "250000")
+        )
+        self.assertIn(payload["starts_at"], moves["starts"])
+        self.assertGreater(
+            len(moves["starts"]), len(self.call("GET", url, "customer")["starts"])
+        )
+        self.call("GET", options, "other", code=404)
+        moved = self.call(
+            "POST",
+            f"{base}/bookings/{booking['id']}/reschedule",
+            "customer",
+            {"version": 1, "starts_at": moves["starts"][-1], "operation_id": "move"},
+            200,
+        )
+        self.assertEqual(
+            (moved["service_duration_minutes"], moved["service_price_kopecks"]),
+            (60, 250000),
+        )
+        self.call("GET", options, "customer", code=409)
+
+    def test_profile_and_owner_rights_rechecked_after_selection(self):
+        from sqlalchemy import update
+
+        org, staff, service, _ = self.setup_catalog()
+        base = f"organizations/{org}"
+        result = self.call(
+            "GET",
+            f"{base}/availability?staff_id={staff}&service_id={service}&day=2027-01-02",
+            "customer",
+        )
+        payload = {
+            "staff_id": staff,
+            "service_id": service,
+            "starts_at": result["starts"][0],
+            "client_name": "Synthetic",
+            "operation_id": "create",
+            "offer_token": result["offer"]["token"],
+        }
+        with self.engine.begin() as c:
+            c.execute(
+                update(m.profiles)
+                .where(m.profiles.c.id == self.customer)
+                .values(is_active=False)
+            )
+        self.call("POST", base + "/bookings", "customer", payload, 401)
+        schedule = f"{base}/staff/{staff}/schedule"
+        v = self.call("GET", schedule)["version"]
+        with self.engine.begin() as c:
+            c.execute(
+                update(m.owners)
+                .where(
+                    m.owners.c.organization_id == org,
+                    m.owners.c.profile_id == self.owner,
+                )
+                .values(is_active=False)
+            )
+        self.call("PUT", schedule, json={"version": v, "intervals": []}, code=403)
+        with self.engine.begin() as c:
+            c.execute(
+                update(m.owners)
+                .where(
+                    m.owners.c.organization_id == org,
+                    m.owners.c.profile_id == self.owner,
+                )
+                .values(is_active=True)
+            )
+        self.assertEqual(self.call("GET", schedule)["version"], v)

@@ -28,7 +28,8 @@ from .service import BookingCore, CoreError
 Positive = Annotated[StrictInt, Field(gt=0, lt=2**63)]
 Version = Annotated[StrictInt, Field(ge=0)]
 Page = Annotated[int, Query(ge=1, le=100)]
-After = Annotated[int, Query(ge=0)]
+Cursor = Annotated[str | None, Query(max_length=512)]
+View = Literal["upcoming", "history"]
 ID = Annotated[str, Field(min_length=1, max_length=128)]
 ResourceID = Annotated[int, ApiPath(gt=0, lt=2**63)]
 QueryID = Annotated[int, Query(gt=0, lt=2**63)]
@@ -182,12 +183,18 @@ def create_app(
     # Postponed annotations cannot resolve a local type alias in FastAPI, so
     # dependencies are declared with Depends defaults on individual endpoints.
     @app.get("/api/v2/organizations")
-    def organizations(after: After = 0, limit: Page = 50, user: int = Depends(actor)):
-        return core.list_organizations(user, after, limit)
+    def organizations(
+        cursor: Cursor = None, limit: Page = 50, user: int = Depends(actor)
+    ):
+        return core.organizations_page(user, cursor, limit)
 
     @app.post("/api/v2/organizations", status_code=201)
     def create_organization(body: OrganizationIn, user: int = Depends(actor)):
         return {"id": core.create_organization(user, body.name, body.timezone, clock())}
+
+    @app.get("/api/v2/organizations/{org}")
+    def organization_info(org: ResourceID, user: int = Depends(actor)):
+        return core.organization_info(user, org)
 
     @app.patch("/api/v2/organizations/{org}/activity")
     def org_activity(org: ResourceID, body: ActiveIn, user: int = Depends(actor)):
@@ -350,8 +357,23 @@ def create_app(
         )
 
     @app.get("/api/v2/me/bookings")
-    def my_bookings(after: After = 0, limit: Page = 50, user: int = Depends(actor)):
-        return core.my_bookings(user, after, limit)
+    def my_bookings(
+        view: View = "upcoming",
+        cursor: Cursor = None,
+        limit: Page = 50,
+        user: int = Depends(actor),
+    ):
+        return core.my_bookings_page(user, clock(), view, cursor, limit)
+
+    @app.get("/api/v2/organizations/{org}/bookings/{bid}/reschedule-options")
+    def move_options(
+        org: ResourceID,
+        bid: ResourceID,
+        day: date,
+        version: QueryID,
+        user: int = Depends(actor),
+    ):
+        return core.reschedule_options(user, org, bid, version, day, clock())
 
     @app.post("/api/v2/organizations/{org}/bookings/{bid}/reschedule")
     def move(
@@ -375,16 +397,20 @@ def create_app(
     def calendar(
         org: ResourceID,
         staff_id: Annotated[int | None, Query(gt=0, lt=2**63)] = None,
-        after: After = 0,
+        view: View = "upcoming",
+        cursor: Cursor = None,
         limit: Page = 50,
         user: int = Depends(actor),
     ):
-        return core.calendar(user, org, staff_id, after, limit)
+        return core.calendar_page(user, org, staff_id, clock(), view, cursor, limit)
 
     @app.get("/api/v2/organizations/{org}/clients")
     def clients(
-        org: ResourceID, after: After = 0, limit: Page = 50, user: int = Depends(actor)
+        org: ResourceID,
+        cursor: Cursor = None,
+        limit: Page = 50,
+        user: int = Depends(actor),
     ):
-        return core.client_cards(user, org, after, limit)
+        return core.client_cards_page(user, org, cursor, limit)
 
     return app

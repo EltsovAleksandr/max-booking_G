@@ -97,6 +97,7 @@ def run(chrome: Path, output: Path):
                     must(page, "assign", "Услуга назначена")
                     must(page, "grant", "Мастер получил доступ к своему расписанию")
                     page.locator("#day").fill("2027-01-02")
+                    must(page, "loadSchedule", "График открыт")
                     must(page, "saveSchedule", "График сохранён")
                     page.screenshot(
                         path=str(output / "01-owner-setup.png"), full_page=True
@@ -134,7 +135,12 @@ def run(chrome: Path, output: Path):
                     login(page, credentials["customer"])
                     page.locator("#org").select_option(org)
                     page.locator("#day").fill("2027-01-02")
-                    page.locator("#availability").click()
+                    page.get_by_role(
+                        "button", name="Подобрать время переноса", exact=True
+                    ).click()
+                    expect(page.locator("#offerDetails")).to_contain_text(
+                        "Перенос по исходным условиям"
+                    )
                     expect(page.locator("#slots option").first).to_be_attached()
                     new = page.locator("#slots option").nth(4).get_attribute("value")
                     page.locator("#slots").select_option(new)
@@ -178,6 +184,7 @@ def run(chrome: Path, output: Path):
                         )
                         page.goto(new_url)
                         login(page, new_credentials["customer"])
+                        page.locator("#mineView").select_option("history")
                         expect(page.locator("#mine")).to_contain_text("Отменена")
                         expect(page.locator("#mine")).to_contain_text("версия 3")
                         page.get_by_role("button", name="История", exact=True).click()

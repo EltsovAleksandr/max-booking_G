@@ -381,13 +381,24 @@ bookings.append_constraint(
         name="bookings_no_staff_overlap",
     )
 )
-Index("ix_bookings_org_start", bookings.c.organization_id, bookings.c.starts_at)
-Index("ix_bookings_client_start", bookings.c.client_profile_id, bookings.c.starts_at)
+Index(
+    "ix_bookings_org_start",
+    bookings.c.organization_id,
+    bookings.c.starts_at,
+    bookings.c.id,
+)
+Index(
+    "ix_bookings_client_start",
+    bookings.c.client_profile_id,
+    bookings.c.starts_at,
+    bookings.c.id,
+)
 Index(
     "ix_bookings_staff_start",
     bookings.c.organization_id,
     bookings.c.staff_id,
     bookings.c.starts_at,
+    bookings.c.id,
 )
 history = Table(
     "booking_history",

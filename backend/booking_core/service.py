@@ -12,10 +12,11 @@ import json
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from typing import Any, Iterator
-from sqlalchemy import and_, delete, exists, insert, or_, select, update
+from sqlalchemy import String, and_, cast, delete, exists, insert, or_, select, update
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 from . import schema as m
+from .pagination import InvalidCursor, id_page, booking_page
 from .time_rules import (
     covers,
     eligible,
@@ -91,6 +92,7 @@ def public_booking(b: dict[str, Any]) -> dict[str, Any]:
         **safe_booking(b),
         "client_name": b["client_name"],
         "service_price_kopecks": b["service_price_kopecks"],
+        "service_price_kopecks_text": str(b["service_price_kopecks"]),
         "service_duration_minutes": b["service_duration_minutes"],
     }
 
@@ -113,6 +115,8 @@ class BookingCore:
         try:
             with self.engine.begin() as c:
                 yield c
+        except InvalidCursor:
+            raise CoreError(422, "invalid_cursor") from None
         except IntegrityError as exc:
             code = getattr(exc.orig, "sqlstate", None)
             if code == "23P01":
@@ -851,6 +855,44 @@ class BookingCore:
                 o["is_owner"] = self._owner(c, actor, o["id"])
             return values
 
+    def _organization_query(self, actor):
+        ownership = exists(
+            select(m.owners.c.organization_id).where(
+                m.owners.c.organization_id == m.organizations.c.id,
+                m.owners.c.profile_id == actor,
+                m.owners.c.is_active,
+            )
+        )
+        return select(
+            m.organizations.c.id,
+            m.organizations.c.name,
+            m.organizations.c.timezone,
+            m.organizations.c.is_active,
+            ownership.label("is_owner"),
+        ).where(or_(m.organizations.c.is_active, ownership))
+
+    def organizations_page(self, actor, cursor, limit):
+        self._page(0, limit)
+        with self.transaction() as c:
+            self._actor(c, actor)
+            return id_page(
+                c,
+                self._organization_query(actor),
+                m.organizations.c.id,
+                scope=f"organizations:{actor}",
+                cursor=cursor,
+                limit=limit,
+            )
+
+    def organization_info(self, actor, org):
+        with self.transaction() as c:
+            self._actor(c, actor)
+            item = row(
+                c, self._organization_query(actor).where(m.organizations.c.id == org)
+            )
+            require(item is not None, "not_found", 404)
+            return item
+
     def catalog(self, actor, org):
         with self.transaction() as c:
             self._actor(c, actor)
@@ -870,6 +912,9 @@ class BookingCore:
                         m.services.c.name,
                         m.services.c.duration_minutes,
                         m.services.c.price_kopecks,
+                        cast(m.services.c.price_kopecks, String).label(
+                            "price_kopecks_text"
+                        ),
                     )
                     .where(m.services.c.organization_id == org, m.services.c.is_active)
                     .order_by(m.services.c.id),
@@ -902,6 +947,33 @@ class BookingCore:
                 ),
             }
 
+    def _available_starts(
+        self, c, o, staff_id, day, now, duration, exclude_booking=None
+    ):
+        tz = timezone(o["timezone"])
+        if (
+            not now.astimezone(tz).date()
+            <= day
+            <= now.astimezone(tz).date() + timedelta(days=30)
+        ):
+            return []
+        work = self._working(c, o["id"], staff_id, day, tz)
+        if not work:
+            return []
+        query = select(m.bookings.c.starts_at, m.bookings.c.ends_at).where(
+            m.bookings.c.organization_id == o["id"],
+            m.bookings.c.staff_id == staff_id,
+            m.bookings.c.status != "cancelled",
+            m.bookings.c.starts_at < work[-1][1],
+            m.bookings.c.ends_at > work[0][0],
+        )
+        if exclude_booking is not None:
+            query = query.where(m.bookings.c.id != exclude_booking)
+        busy = rows(c, query)
+        return free_starts(
+            day, tz, now, duration, work, [(r["starts_at"], r["ends_at"]) for r in busy]
+        )
+
     def availability_offer(self, actor, org, staff_id, service_id, day, now):
         now = instant(now)
         require(type(day) is date)
@@ -909,35 +981,50 @@ class BookingCore:
             self._actor(c, actor)
             o = self._org(c, org)
             svc, terms = self._offer(c, actor, o, staff_id, service_id)
-            tz = timezone(o["timezone"])
-            if (
-                not now.astimezone(tz).date()
-                <= day
-                <= now.astimezone(tz).date() + timedelta(days=30)
-            ):
-                return {"offer": terms, "starts": []}
-            work = self._working(c, org, staff_id, day, tz)
-            if not work:
-                return {"offer": terms, "starts": []}
-            busy = rows(
-                c,
-                select(m.bookings.c.starts_at, m.bookings.c.ends_at).where(
-                    m.bookings.c.organization_id == org,
-                    m.bookings.c.staff_id == staff_id,
-                    m.bookings.c.status != "cancelled",
-                    m.bookings.c.starts_at < work[-1][1],
-                    m.bookings.c.ends_at > work[0][0],
+            return {
+                "offer": terms,
+                "starts": self._available_starts(
+                    c, o, staff_id, day, now, svc["duration_minutes"]
                 ),
+            }
+
+    def reschedule_options(self, actor, org, bid, version, day, now):
+        now = instant(now)
+        require(type(day) is date and type(version) is int and version > 0)
+        with self.transaction() as c:
+            self._actor(c, actor)
+            o = self._org(c, org)
+            b = self._booking(c, org, bid)
+            owner = self._owner(c, actor, org)
+            require(owner or b["client_profile_id"] == actor, "not_found", 404)
+            require(b["version"] == version, "stale_version", 409)
+            require(b["status"] == "confirmed", "booking_not_confirmed", 409)
+            old_start = instant(b["starts_at"])
+            require(
+                old_start > now and (owner or old_start >= now + timedelta(hours=1)),
+                "cancellation_window",
+                409,
             )
-            starts = free_starts(
-                day,
-                tz,
-                now,
-                svc["duration_minutes"],
-                work,
-                [(r["starts_at"], r["ends_at"]) for r in busy],
-            )
-            return {"offer": terms, "starts": starts}
+            # Current assignment must still be valid, but the incumbent booking's
+            # price and duration are immutable snapshots, not today's catalogue.
+            self._assignment(c, org, b["staff_id"], b["service_id"])
+            return {
+                "booking_id": bid,
+                "version": version,
+                "staff_id": b["staff_id"],
+                "service_id": b["service_id"],
+                "price_kopecks": str(b["service_price_kopecks"]),
+                "duration_minutes": b["service_duration_minutes"],
+                "starts": self._available_starts(
+                    c,
+                    o,
+                    b["staff_id"],
+                    day,
+                    now,
+                    b["service_duration_minutes"],
+                    exclude_booking=bid,
+                ),
+            }
 
     def availability(self, actor, org, staff_id, service_id, day, now):
         return self.availability_offer(actor, org, staff_id, service_id, day, now)[
@@ -1267,6 +1354,23 @@ class BookingCore:
                 )
             ]
 
+    def my_bookings_page(self, actor, now, view, cursor, limit):
+        self._page(0, limit)
+        with self.transaction() as c:
+            self._actor(c, actor)
+            page = booking_page(
+                c,
+                select(m.bookings).where(m.bookings.c.client_profile_id == actor),
+                m.bookings,
+                scope=f"mine:{actor}:{view}",
+                cursor=cursor,
+                limit=limit,
+                now=now,
+                view=view,
+            )
+            page["items"] = [public_booking(b) for b in page["items"]]
+            return page
+
     def _calendar_scope(self, c, actor, org, staff_id):
         if self._owner(c, actor, org):
             return staff_id, True, True
@@ -1328,23 +1432,68 @@ class BookingCore:
             )
             if scope is not None:
                 query = query.where(m.bookings.c.staff_id == scope)
-            result = []
-            for b in rows(c, query.order_by(m.bookings.c.id).limit(limit)):
-                if clients and services:
-                    item = public_booking(b)
-                else:
-                    item = {
-                        "id": b["id"],
-                        "starts_at": instant(b["starts_at"]).isoformat(),
-                        "ends_at": instant(b["ends_at"]).isoformat(),
-                        "status": b["status"],
-                        "version": b["version"],
-                        "label": b["client_name"] if clients else "Занято",
-                    }
-                    if services:
-                        item["service_id"] = b["service_id"]
-                result.append(item)
-            return result
+            return [
+                self._calendar_item(b, clients, services)
+                for b in rows(c, query.order_by(m.bookings.c.id).limit(limit))
+            ]
+
+    @staticmethod
+    def _calendar_item(b, clients, services):
+        if clients and services:
+            return public_booking(b)
+        item = {
+            "id": b["id"],
+            "starts_at": instant(b["starts_at"]).isoformat(),
+            "ends_at": instant(b["ends_at"]).isoformat(),
+            "status": b["status"],
+            "version": b["version"],
+            "label": b["client_name"] if clients else "Занято",
+        }
+        if services:
+            item["service_id"] = b["service_id"]
+        return item
+
+    def calendar_page(self, actor, org, staff_id, now, view, cursor, limit):
+        self._page(0, limit)
+        with self.transaction() as c:
+            self._actor(c, actor)
+            self._org(c, org, active=False)
+            scope, clients, services = self._calendar_scope(c, actor, org, staff_id)
+            query = select(m.bookings).where(m.bookings.c.organization_id == org)
+            if scope is not None:
+                query = query.where(m.bookings.c.staff_id == scope)
+            page = booking_page(
+                c,
+                query,
+                m.bookings,
+                scope=f"calendar:{actor}:{org}:{scope}:{int(clients)}:{int(services)}:{view}",
+                cursor=cursor,
+                limit=limit,
+                now=now,
+                view=view,
+            )
+            page["items"] = [
+                self._calendar_item(b, clients, services) for b in page["items"]
+            ]
+            return page
+
+    def client_cards_page(self, actor, org, cursor, limit):
+        self._page(0, limit)
+        with self.transaction() as c:
+            self._actor(c, actor)
+            self._org(c, org)
+            require(self._owner(c, actor, org), "forbidden", 403)
+            query = select(m.cards.c.id, m.cards.c.display_name, m.cards.c.phone).where(
+                m.cards.c.organization_id == org
+            )
+            return id_page(
+                c,
+                query,
+                m.cards.c.id,
+                scope=f"cards:{actor}:{org}",
+                cursor=cursor,
+                limit=limit,
+            )
 
     def client_cards(self, actor, org, after=0, limit=50):
         self._page(after, limit)

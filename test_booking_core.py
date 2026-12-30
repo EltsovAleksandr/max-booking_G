@@ -408,6 +408,58 @@ class PostgreSQLCoreTest(unittest.TestCase):
             "cancelled",
         )
 
+    def test_concurrent_offer_change_and_confirmation_atomic(self):
+        quote = self.core.offer_for(self.client, self.org, self.staff, self.service)[
+            "token"
+        ]
+        gate = threading.Barrier(2)
+
+        def confirm():
+            gate.wait(timeout=10)
+            try:
+                return self.booking(offer_token=quote)
+            except CoreError as exc:
+                self.assertEqual(exc.code, "offer_changed")
+                return None
+
+        def edit():
+            gate.wait(timeout=10)
+            self.core.edit_service(
+                self.owner, self.org, self.service, "Changed", 90, 4100, True, NOW
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            result = pool.submit(confirm)
+            update_result = pool.submit(edit)
+            confirmed = result.result(timeout=15)
+            update_result.result(timeout=15)
+        actual = self.core.my_bookings(self.client)
+        if confirmed is not None:
+            self.assertEqual(
+                (
+                    confirmed["service_price_kopecks"],
+                    confirmed["service_duration_minutes"],
+                ),
+                (1000, 60),
+            )
+            self.assertEqual(len(actual), 1)
+            replay = self.booking(offer_token=quote)
+            self.assertTrue(replay["replayed"])
+            self.rejected(
+                "operation_conflict",
+                lambda: self.booking(
+                    offer_token=self.core.offer_for(
+                        self.client, self.org, self.staff, self.service
+                    )["token"]
+                ),
+            )
+        else:
+            self.assertEqual(actual, [])
+        current = self.core.offer_for(self.client, self.org, self.staff, self.service)
+        self.assertEqual(
+            (current["price_kopecks"], current["duration_minutes"]), ("4100", 90)
+        )
+
     def test_same_operation_concurrent_and_noop(self):
         gate = threading.Barrier(8)
 
