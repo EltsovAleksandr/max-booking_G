@@ -1,0 +1,22 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Booking Calendar//ICS Export 1//EN
+CALSCALE:GREGORIAN
+X-WR-TIMEZONE:Europe/Moscow
+BEGIN:VEVENT
+UID:e2299440f425dea3a1380f557b908dede2ae5e50e4ec720883a41c1c5cdaa514
+DTSTAMP:20261225T040000Z
+DTSTART:20261227T110000Z
+DTEND:20261227T120000Z
+CREATED:20261225T040000Z
+LAST-MODIFIED:20261225T040000Z
+SEQUENCE:0
+STATUS:CONFIRMED
+SUMMARY:Пропущенное занятие
+LOCATION:Вымышленный адрес\, учебный стенд
+DESCRIPTION:Организация: Спортзал «Демо»\nМаст
+ ер: Тренер Д\nУслуга: Пропущенное занятие
+ \nСинтетическое событие\; не является реа
+ льной записью.
+END:VEVENT
+END:VCALENDAR

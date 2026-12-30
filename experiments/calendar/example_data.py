@@ -29,12 +29,11 @@ def example_files() -> dict[str, bytes]:
     en = replace(event, booking_id=2, summary="Haircut — Studio No. 1",
                  organization="Studio No. 1", staff="Alex", service="Haircut",
                  address="10 Test Street, Tver", description="Demo only")
-    args = dict(now=NOW, namespace=DEMO_NAMESPACE)
     return {
-        "booking_ru.ics": generate_ics(event, **args),
-        "booking_en.ics": generate_ics(en, **args),
-        "booking_minimal.ics": generate_ics(event, minimal=True, **args),
-        "booking_multiple.ics": generate_calendar((event, en), **args),
+        "booking_ru.ics": generate_ics(event, now=NOW, namespace=DEMO_NAMESPACE),
+        "booking_en.ics": generate_ics(en, now=NOW, namespace=DEMO_NAMESPACE),
+        "booking_minimal.ics": generate_ics(event, minimal=True, now=NOW, namespace=DEMO_NAMESPACE),
+        "booking_multiple.ics": generate_calendar((event, en), now=NOW, namespace=DEMO_NAMESPACE),
     }
 
 

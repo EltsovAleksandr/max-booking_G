@@ -1,0 +1,21 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Booking Calendar//ICS Export 1//EN
+CALSCALE:GREGORIAN
+BEGIN:VEVENT
+UID:46521ef8bb8eeed4809fbd3e29e7a38a2bde9d3f1690b638797eea50df8d3e97
+DTSTAMP:20261229T080000Z
+DTSTART:20270103T130000Z
+DTEND:20270103T140000Z
+CREATED:20261229T040000Z
+LAST-MODIFIED:20261229T080000Z
+SEQUENCE:4
+STATUS:CANCELLED
+SUMMARY:Стрижка и укладка
+LOCATION:Вымышленный адрес\, учебный стенд
+DESCRIPTION:Организация: Барбершоп «Учебный»\n
+ Мастер: Мастер Е\nУслуга: Стрижка и уклад
+ ка\nСинтетическое событие\; не является р
+ еальной записью.
+END:VEVENT
+END:VCALENDAR
