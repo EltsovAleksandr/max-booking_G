@@ -20,6 +20,8 @@ from urllib.parse import urlencode
 
 import httpx
 
+from scripts.staging_docker import DockerEndpointError, resolve_local_docker
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -258,17 +260,14 @@ def compose() -> None:
             "BOOKING_DESKTOP_PREVIEW", "STAGING_BOT_ENABLED", "STAGING_IMAGE_REF", "STAGING_HTTP_PORT",
             "STAGING_HTTPS_PORT", "STAGING_PROXY_FILE")) + "\n")
         env_file.chmod(0o600)
-        cmd = ["docker", "compose", "--project-name", project, "--env-file", str(env_file),
-               "-f", str(ROOT / "docker-compose.staging.yml")]
+        connection = resolve_local_docker(env, ROOT)
+        env = connection.env(env)
+        cmd = connection.command("compose", "--project-name", project, "--env-file", str(env_file),
+               "-f", str(ROOT / "docker-compose.staging.yml"))
         def run(*args, capture=False):
             result = subprocess.run([*cmd, *args], env=env, cwd=ROOT, check=True,
                                     capture_output=capture, text=True, timeout=600)
             return result.stdout if capture else ""
-        endpoint = env.get("DOCKER_HOST") or subprocess.run(["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
-                    env=env, check=True, capture_output=True, text=True, timeout=15).stdout.strip()
-        if not endpoint.startswith(("unix://", "npipe://")):
-            raise RuntimeError("Refuse smoke against remote Docker context")
-        subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"], env=env, check=True, timeout=15)
         print(f"Compose project={project}; volumes retained after stop", flush=True)
         try:
             run("config", "--quiet")
@@ -327,12 +326,12 @@ def compose() -> None:
             print(f"Compose HTTPS redirect 308 and verified TLS 200 on custom port {https_port} OK", flush=True)
             # Only synthetic test containers are inspected, no environment values printed.
             ids = run("ps", "-q", capture=True).split()
-            subprocess.run(["docker", "stats", "--no-stream", "--format", "{{.Name}} {{.CPUPerc}} {{.MemUsage}}", *ids],
-                           check=True, timeout=30)
-            subprocess.run(["docker", "image", "inspect", "--format", "{{.Size}}", "timepolis-staging:"+project],
-                           check=True, timeout=15)
-            image = subprocess.run(["docker", "image", "inspect", "timepolis-staging:"+project], check=True,
-                                   capture_output=True, text=True, timeout=15).stdout
+            subprocess.run(connection.command("stats", "--no-stream", "--format", "{{.Name}} {{.CPUPerc}} {{.MemUsage}}", *ids),
+                           env=env, check=True, timeout=30)
+            subprocess.run(connection.command("image", "inspect", "--format", "{{.Size}}", "timepolis-staging:"+project),
+                           env=env, check=True, timeout=15)
+            image = subprocess.run(connection.command("image", "inspect", "timepolis-staging:"+project), check=True,
+                                   env=env, capture_output=True, text=True, timeout=15).stdout
             assert env["SESSION_SECRET"] not in image and env["BOT_TOKEN"] not in image
             logs = run("logs", "--no-color", capture=True)
             for forbidden in [env["SESSION_SECRET"], env["BOT_TOKEN"], "SECRET-CANARY", customer["Authorization"]]:
@@ -354,7 +353,11 @@ def main():
     if (args.native_caddy is None) == (not args.compose):
         parser.error("choose exactly one of --native-caddy or --compose")
     if args.compose:
-        compose()
+        try:
+            compose()
+        except DockerEndpointError as exc:
+            print(str(exc), file=sys.stderr)
+            raise SystemExit(2) from None
     else:
         native(args.native_caddy.resolve())
 

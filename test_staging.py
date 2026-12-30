@@ -281,5 +281,144 @@ class ComposeConfigRegressionTest(unittest.TestCase):
                     check_compose_config(broken, 25443)
 
 
+
+class DockerEndpointRegressionTest(unittest.TestCase):
+    """No daemon calls: verify precedence, fail-closed and command pinning."""
+    def resolve(self, env, outputs):
+        import subprocess
+        from scripts.staging_docker import resolve_local_docker
+        with patch("scripts.staging_docker.subprocess.run", side_effect=[
+            subprocess.CompletedProcess([], 0, stdout=value + "\n")
+            if isinstance(value, str) else value for value in outputs
+        ]) as run:
+            result = resolve_local_docker(env, Path("."))
+            return result, run.call_args_list
+
+    @unittest.skipUnless(os.name == "posix", "POSIX socket")
+    def test_explicit_context_overrides_remote_host(self):
+        local = "unix:///var/run/docker.sock"
+        connection, calls = self.resolve({"DOCKER_HOST": "ssh://example.invalid", "DOCKER_CONTEXT": "local"},
+                                         [local, "29.0"])
+        self.assertEqual(calls[0].args[0], ["docker", "context", "inspect", "--format",
+                         "{{.Endpoints.docker.Host}}", "--", "local"])
+        self.assertEqual(calls[1].args[0], ["docker", "--host", local, "info", "--format", "{{.ServerVersion}}"])
+        self.assertEqual(calls[1].kwargs["env"]["DOCKER_CONTEXT"], "")
+        self.assertEqual(calls[1].kwargs["env"]["DOCKER_HOST"], local)
+        self.assertEqual(connection.endpoint, local)
+
+    def test_remote_context_overrides_local_host_before_daemon_call(self):
+        from scripts.staging_docker import resolve_local_docker, DockerEndpointError
+        import subprocess
+        with patch("scripts.staging_docker.subprocess.run", return_value=subprocess.CompletedProcess(
+                [], 0, stdout="ssh://example.invalid\n")) as run:
+            with self.assertRaises(DockerEndpointError):
+                resolve_local_docker({"DOCKER_HOST": "unix:///var/run/docker.sock",
+                                      "DOCKER_CONTEXT": "remote"}, Path("."))
+            self.assertEqual(run.call_count, 1)
+            self.assertIn("remote", run.call_args.args[0])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX socket")
+    def test_host_without_context_and_pin(self):
+        local = "unix:///var/run/docker.sock"
+        connection, calls = self.resolve({"DOCKER_HOST": local}, ["29.0"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].args[0], connection.command("info", "--format", "{{.ServerVersion}}"))
+        env = connection.env({"DOCKER_CONTEXT": "changed", "DOCKER_HOST": "ssh://example.invalid",
+                              "BUILDX_BUILDER": "remote", "COMPOSE_BAKE": "true", "BUILDKIT_HOST": "tcp://example.invalid"})
+        self.assertEqual(env["DOCKER_CONTEXT"], "")
+        self.assertEqual(env["DOCKER_HOST"], local)
+        self.assertEqual(env["BUILDX_BUILDER"], "default")
+        self.assertEqual(env["COMPOSE_BAKE"], "false")
+        self.assertNotIn("BUILDKIT_HOST", env)
+        for args in (("compose", "up"), ("compose", "stop"), ("inspect", "id"), ("stats",)):
+            self.assertEqual(connection.command(*args), ["docker", "--host", local, *args])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX socket")
+    def test_selected_context_is_inspected_by_name(self):
+        local = "unix:///var/run/docker.sock"
+        _, calls = self.resolve({}, ["desktop-linux", local, "29.0"])
+        self.assertEqual(calls[0].args[0], ["docker", "context", "show"])
+        self.assertEqual(calls[1].args[0][-2:], ["--", "desktop-linux"])
+
+    def test_default_context_is_host_based(self):
+        import subprocess
+        from scripts.staging_docker import DockerEndpointError, resolve_local_docker
+        with patch("scripts.staging_docker.subprocess.run", return_value=subprocess.CompletedProcess(
+                [], 0, stdout="tcp://example.invalid:2375\n")) as run:
+            with self.assertRaises(DockerEndpointError):
+                resolve_local_docker({"DOCKER_CONTEXT": "default", "DOCKER_HOST": "tcp://example.invalid:2375"}, Path("."))
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][-1], "default")
+
+    def test_malformed_and_remote_hosts_fail_closed(self):
+        from scripts.staging_docker import resolve_local_docker, DockerEndpointError
+        for endpoint in ("tcp://127.0.0.1:2375", "ssh://example.invalid", "unix://relative",
+                         "unix:///socket?bad", "npipe:////remote/pipe/docker", "unix:///a\nssh://else"):
+            with self.subTest(endpoint=endpoint), patch("scripts.staging_docker.subprocess.run") as run:
+                with self.assertRaises(DockerEndpointError):
+                    resolve_local_docker({"DOCKER_HOST": endpoint}, Path("."))
+                run.assert_not_called()
+
+    def test_missing_ambiguous_failed_metadata_and_daemon(self):
+        import subprocess
+        from scripts.staging_docker import resolve_local_docker, DockerEndpointError
+        for output in ("", "one\ntwo", " unix:///socket", subprocess.CalledProcessError(1, ["docker"]),
+                       subprocess.TimeoutExpired(["docker"], 15), FileNotFoundError()):
+            with self.subTest(output=type(output).__name__), patch("scripts.staging_docker.subprocess.run", side_effect=[
+                subprocess.CompletedProcess([], 0, stdout=output) if isinstance(output, str) else output
+            ]) as run:
+                with self.assertRaises(DockerEndpointError):
+                    resolve_local_docker({"DOCKER_CONTEXT": "unresolved"}, Path("."))
+                self.assertEqual(run.call_count, 1)
+        if os.name == "posix":
+            with patch("scripts.staging_docker.subprocess.run", side_effect=subprocess.CalledProcessError(1, ["docker"])) as run:
+                with self.assertRaises(DockerEndpointError):
+                    resolve_local_docker({"DOCKER_HOST": "unix:///missing"}, Path("."))
+                self.assertEqual(run.call_count, 1)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX socket")
+    def test_release_all_docker_commands_are_pinned(self):
+        import subprocess
+        from scripts.staging_docker import LocalDocker
+        from scripts.staging_release import Release
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "env"
+            env_file.touch(mode=0o600)
+            release = Release(env_file, "timepolis-staging-audit", "a" * 40)
+            with patch("scripts.staging_release.resolve_local_docker", return_value=LocalDocker("unix:///socket")) as resolver, \
+                 patch("scripts.staging_release.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="")) as run:
+                release.check()
+                release.env["DOCKER_CONTEXT"] = "remote"
+                release.env["DOCKER_HOST"] = "ssh://example.invalid"
+                release.dc("up")
+                release.run(["docker", "inspect", "container"], capture=True)
+                self.assertEqual(resolver.call_count, 1)
+                self.assertEqual(run.call_count, 3)
+                for call in run.call_args_list:
+                    self.assertEqual(call.args[0][:3], ["docker", "--host", "unix:///socket"])
+                    self.assertEqual(call.kwargs["env"]["DOCKER_CONTEXT"], "")
+                    self.assertEqual(call.kwargs["env"]["DOCKER_HOST"], "unix:///socket")
+
+    def test_release_and_smoke_refuse_before_mutation(self):
+        from scripts.staging_docker import DockerEndpointError
+        from scripts.staging_release import Release
+        from scripts.staging_smoke import compose
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "env"
+            env_file.touch(mode=0o600)
+            release = Release(env_file, "timepolis-staging-audit", "a" * 40)
+            for operation in (release.check, lambda: release.deploy(None), lambda: release.rollback("b" * 40, True)):
+                with patch("scripts.staging_release.resolve_local_docker", side_effect=DockerEndpointError("refused")), \
+                     patch("scripts.staging_release.subprocess.run") as run:
+                    with self.assertRaises(DockerEndpointError):
+                        operation()
+                    run.assert_not_called()
+        with patch("scripts.staging_smoke.resolve_local_docker", side_effect=DockerEndpointError("refused")), \
+             patch("scripts.staging_smoke.subprocess.run") as run:
+            with self.assertRaises(DockerEndpointError):
+                compose()
+            run.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from scripts.staging_docker import DockerEndpointError, LocalDocker, resolve_local_docker
+
 ROOT = Path(__file__).resolve().parents[1]
 SHA = re.compile(r"[a-f0-9]{40}")
 
@@ -37,11 +39,18 @@ class Release:
         if path.is_symlink() or not path.is_file() or (os.name == "posix" and path.stat().st_mode & 0o077):
             raise ReleaseError("Private environment file required (chmod 600)")
         self.env = clean_env(dict(os.environ), sha)
+        self.connection: LocalDocker | None = None
         self.cmd = ["docker", "compose", "--project-name", project, "--env-file", str(path.resolve()),
                     "-f", str(ROOT / "docker-compose.staging.yml")]
 
     def run(self, args: list[str], *, capture=False, check=True):
-        return subprocess.run(args, cwd=ROOT, env=self.env, check=check, text=True,
+        env = self.env
+        if args[0] == "docker":
+            self.require_local_daemon()
+            assert self.connection is not None
+            args = self.connection.command(*args[1:])
+            env = self.connection.env(env)
+        return subprocess.run(args, cwd=ROOT, env=env, check=check, text=True,
                               stdout=subprocess.PIPE if capture else None,
                               stderr=subprocess.DEVNULL if capture else None, timeout=600)
 
@@ -76,12 +85,8 @@ class Release:
         self.dc("exec", "-T", "backend", "python", "-m", "scripts.staging_sqlite", "backup")
 
     def require_local_daemon(self):
-        endpoint = self.env.get("DOCKER_HOST")
-        if not endpoint:
-            endpoint = self.run(["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
-                                capture=True).stdout.strip()
-        if not endpoint.startswith(("unix://", "npipe://")):
-            raise ReleaseError("Run on the actual staging host with its local Docker socket")
+        if self.connection is None:
+            self.connection = resolve_local_docker(self.env, ROOT)
 
     def deploy(self, expected: str | None):
         self.require_local_daemon()
@@ -152,7 +157,7 @@ def main() -> int:
                 raise ReleaseError("Rollback requires --expected-current")
             release.rollback(expected, args.confirm_compatible)
         return 0
-    except ReleaseError as exc:
+    except (ReleaseError, DockerEndpointError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     except (ValueError, subprocess.SubprocessError, OSError):
