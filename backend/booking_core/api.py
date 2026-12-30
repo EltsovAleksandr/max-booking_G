@@ -79,6 +79,14 @@ class AssignmentIn(Input):
     is_active: StrictBool = True
 
 
+class GrantStaffIn(Input):
+    profile_id: Positive
+
+
+class RevokeStaffIn(GrantStaffIn):
+    member_id: Positive
+
+
 class WeeklyItem(Input):
     weekday: Annotated[StrictInt, Field(ge=1, le=7)]
     start_minute: Annotated[StrictInt, Field(ge=0, lt=1440)]
@@ -221,16 +229,36 @@ def create_app(
                 raise CoreError(403, "invalid_staff_link")
         return {"id": core.create_staff(user, org, body.name, clock(), principal)}
 
+    @app.get("/api/v2/organizations/{org}/staff/{staff_id}/access")
+    def staff_access(org: ResourceID, staff_id: ResourceID, user: int = Depends(actor)):
+        return core.staff_access(user, org, staff_id)
+
     @app.post(
         "/api/v2/organizations/{org}/staff/{staff_id}/grant-own-schedule",
         status_code=201,
     )
-    def grant_own(org: ResourceID, staff_id: ResourceID, user: int = Depends(actor)):
-        return {"id": core.grant_own_schedule(user, org, staff_id, clock())}
+    def grant_own(
+        org: ResourceID,
+        staff_id: ResourceID,
+        body: GrantStaffIn,
+        user: int = Depends(actor),
+    ):
+        return {
+            "id": core.grant_own_schedule(
+                user, org, staff_id, clock(), expected_profile_id=body.profile_id
+            )
+        }
 
-    @app.post("/api/v2/organizations/{org}/members/{member}/revoke")
-    def revoke(org: ResourceID, member: ResourceID, user: int = Depends(actor)):
-        core.revoke_access(user, org, member, clock())
+    @app.post("/api/v2/organizations/{org}/staff/{staff_id}/revoke-access")
+    def revoke(
+        org: ResourceID,
+        staff_id: ResourceID,
+        body: RevokeStaffIn,
+        user: int = Depends(actor),
+    ):
+        core.revoke_access(
+            user, org, staff_id, body.profile_id, body.member_id, clock()
+        )
         return {"ok": True}
 
     @app.post("/api/v2/organizations/{org}/services", status_code=201)

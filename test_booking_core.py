@@ -352,7 +352,9 @@ class PostgreSQLCoreTest(unittest.TestCase):
         self.rejected(
             "forbidden", lambda: self.core.client_cards(self.master, self.org)
         )
-        self.core.revoke_access(self.owner, self.org, self.member, NOW)
+        self.core.revoke_access(
+            self.owner, self.org, self.staff, self.master, self.member, NOW
+        )
         self.rejected("forbidden", lambda: self.core.calendar(self.master, self.org))
         self.core.reschedule(
             self.owner,

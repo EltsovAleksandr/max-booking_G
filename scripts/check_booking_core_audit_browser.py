@@ -326,7 +326,9 @@ def audit_business(browser, output):
                 q.locator("#refreshCalendar").click()
                 expect(q.locator("#calendar")).to_contain_text("Занято")
                 expect(q.locator("#calendar")).not_to_contain_text("Synthetic client")
-                core.revoke_access(profiles["owner"], a, member, NOW)
+                core.revoke_access(
+                    profiles["owner"], a, staff, profiles["master"], member, NOW
+                )
                 q.locator("#refreshCalendar").click()
                 expect(q.locator("#calendar")).to_contain_text("Нет доступа")
                 expect(q.locator("#calendar")).not_to_contain_text("Занято")

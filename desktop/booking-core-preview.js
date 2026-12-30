@@ -1,8 +1,9 @@
 "use strict";
 const $ = id => document.getElementById(id);
 let token = "", authEpoch = 0, orgEpoch = 0, selectionEpoch = 0;
-let organizations = [], org = null, member = null, catalog = null, offer = null, editor = null, moveOffer = null;
+let organizations = [], org = null, staffAccess = null, catalog = null, offer = null, editor = null, moveOffer = null;
 let pending = null, mutationInFlight = false, editorRequest = 0, catalogRequest = 0, catalogReady = false;
+let accessRequest = 0, accessWrite = false;
 const busyButtons = new Set();
 class StaleContext extends Error {}
 const pagers = Object.fromEntries(["org", "mine", "calendar", "cards"].map(k => [k, {cursor:null, stack:[], next:null, serial:0}]));
@@ -19,16 +20,60 @@ function guard(c,scope){if(!same(c,scope))throw new StaleContext();}
 function formatPrice(raw){const n=BigInt(raw);return (n/100n).toLocaleString("ru-RU")+(n%100n===0n?"":","+String(n%100n).padStart(2,"0"))+" ₽";}
 function terms(o){return o?o.service_name+" · "+o.staff_name+" · "+formatPrice(o.price_kopecks)+" · "+o.duration_minutes+" мин":"";}
 function invalidateOffer(){selectionEpoch++;offer=null;moveOffer=null;clear("slots");$("offerDetails").textContent="";syncControls();}
-function editorButtons(){for(const id of ["saveSchedule","closeDay","openDay","saveException"])$(id).disabled=busyButtons.has(id)||!editor|| (id==="saveSchedule"&&editor.multiple);}
+function editorButtons(){for(const id of ["saveSchedule","closeDay","openDay","saveException"])$(id).disabled=busyButtons.has(id)||!org?.is_owner||!catalogReady||!editor|| (id==="saveSchedule"&&editor.multiple);}
 function syncControls(){
     const ready=!!org&&catalogReady&&!!value("staff")&&!!value("day");
     for(const id of ["loadSchedule","refreshSchedule"])$(id).disabled=busyButtons.has(id)||!ready;
     $("availability").disabled=busyButtons.has("availability")||!ready||!value("service");
     $("book").disabled=busyButtons.has("book")||!offer||!value("slots")||!!pending||mutationInFlight;
+    $("assign").disabled=busyButtons.has("assign")||!org?.is_owner||!catalogReady||!value("staff")||!value("service");
+    $("refreshAccess").disabled=busyButtons.has("refreshAccess")||!org?.is_owner||!catalogReady||!value("staff");
+    $("grant").disabled=busyButtons.has("grant")||accessWrite||!staffAccess?.can_grant;
+    $("revoke").hidden=!staffAccess?.can_revoke;
+    $("revoke").disabled=busyButtons.has("revoke")||accessWrite||!staffAccess?.can_revoke;
     editorButtons();
 }
 function invalidateEditor(){editorRequest++;editor=null;editorButtons();$("editorStatus").textContent="Сначала откройте график.";}
-function selectionChanged(){invalidateOffer();invalidateEditor();}
+function selectionChanged(){invalidateOffer();invalidateEditor();refreshStaffAccess().catch(report);}
+function clearStaffAccess(){accessRequest++;staffAccess=null;$("accessStatus").textContent="";syncControls();}
+async function refreshStaffAccess(){
+    clearStaffAccess();
+    if(!token||!org?.is_owner||!catalogReady||!value("staff"))return;
+    const c=context(), request=accessRequest, orgId=org.id, staffId=selected("staff");
+    const check=()=>{guard(c,"org");if(request!==accessRequest||org?.id!==orgId||selected("staff")!==staffId)throw new StaleContext();};
+    $("accessStatus").textContent="Загрузка доступа…";
+    let data;
+    try{data=await api(staffPath("/access"));check();}
+    catch(e){check();$("accessStatus").textContent="Не удалось обновить доступ. Обновите состояние.";throw e;}
+    if(data.organization_id!==orgId||data.staff_id!==staffId)throw Error("Несовпадение выбранного сотрудника");
+    staffAccess=Object.freeze(data);
+    const statuses={unlinked:"Профиль не связан",not_granted:"Доступ не выдан",active:"Доступ действует",revoked:"Доступ отозван",unavailable:"Доступ недоступен"};
+    $("accessStatus").textContent=data.staff_name+" · "+(statuses[data.status]||"Неизвестное состояние");
+    syncControls();
+}
+async function changeStaffAccess(revoke){
+    if(accessWrite||!staffAccess||(revoke?!staffAccess.can_revoke:!staffAccess.can_grant))throw Error("Обновите состояние доступа выбранного мастера");
+    const snap=staffAccess,c=context(),target=staffPath(revoke?"/revoke-access":"/grant-own-schedule");
+    if(snap.organization_id!==org?.id||snap.staff_id!==selected("staff"))throw new StaleContext();
+    if(revoke&&!window.confirm("Отозвать доступ сотрудника «"+snap.staff_name+"» в организации «"+org.name+"»?"))return;
+    guard(c,"selection");
+    accessWrite=true;clearStaffAccess();
+    const currentTarget=()=>org?.is_owner&&org.id===snap.organization_id&&catalogReady&&String(snap.staff_id)===value("staff");
+    let refreshed=true;
+    try{
+        const body={profile_id:snap.profile_id};if(revoke)body.member_id=snap.member_id;
+        await api(target,"POST",body);
+    }catch(e){guard(c,"selection");throw e;}
+    finally{
+        accessWrite=false;syncControls();
+        if(currentTarget()){
+            try{await refreshStaffAccess();}
+            catch(e){refreshed=false;}
+        }
+    }
+    guard(c,"selection");
+    note((revoke?"Доступ отозван":"Мастер получил доступ к своему расписанию")+(refreshed?"":"; обновите состояние доступа"));
+}
 function option(select,val,label){const node=document.createElement("option");node.value=String(val);node.textContent=label;select.append(node);}
 function format(utc,tz=org?.timezone||"UTC"){try{return new Intl.DateTimeFormat("ru-RU",{timeZone:tz,dateStyle:"short",timeStyle:"short"}).format(new Date(utc));}catch{return utc;}}
 function isoDay(tz){const parts=new Intl.DateTimeFormat("en-CA",{timeZone:tz,year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(Date.now());const get=t=>parts.find(p=>p.type===t).value;const d=new Date(get("year")+"-"+get("month")+"-"+get("day")+"T00:00:00Z");d.setUTCDate(d.getUTCDate()+1);return d.toISOString().slice(0,10);}
@@ -38,7 +83,7 @@ async function api(url,method="GET",body){
     let r;try{r=await fetch("/api/v2/"+url,{method,headers:{"Authorization":"Bearer "+token,"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body),cache:"no-store",signal:AbortSignal.timeout(15000)});}catch(e){if(epoch!==authEpoch)throw new StaleContext();throw e;}
     const data=await r.json();if(epoch!==authEpoch)throw new StaleContext();
     if(!r.ok){
-        const errors={overlap:"Время уже занято",offer_changed:"Условия изменились. Подтвердите заново",offer_unavailable:"Предложение больше недоступно",forbidden:"Нет доступа",stale_version:"Запись уже изменилась",stale_schedule:"Другой пользователь изменил график. Ваши значения сохранены. Обновите снимок без сброса введённого.",outside_schedule:"Время вне графика",outside_booking_window:"Время вне допустимого периода",schedule_conflict:"Сначала перенесите или отмените конфликтующую запись",unauthenticated:"Недействительный тестовый вход",cancellation_window:"Слишком поздно для отмены/переноса"};
+        const errors={overlap:"Время уже занято",offer_changed:"Условия изменились. Подтвердите заново",offer_unavailable:"Предложение больше недоступно",forbidden:"Нет доступа",stale_version:"Запись уже изменилась",stale_staff_access:"Назначение сотрудника изменилось. Обновите состояние доступа.",existing_membership_requires_review:"Назначение уже существует. Обновите состояние; восстановление доступа не предусмотрено.",stale_schedule:"Другой пользователь изменил график. Ваши значения сохранены. Обновите снимок без сброса введённого.",outside_schedule:"Время вне графика",outside_booking_window:"Время вне допустимого периода",schedule_conflict:"Сначала перенесите или отмените конфликтующую запись",unauthenticated:"Недействительный тестовый вход",cancellation_window:"Слишком поздно для отмены/переноса"};
         const e=Error(errors[data.error]||("Ошибка "+r.status+" · "+(data.error||"неизвестно")));e.status=r.status;e.code=data.error;e.offer=data.offer;throw e;
     }
     return data;
@@ -72,14 +117,14 @@ async function reloadOrgs(preferred=org?.id,direction=null){
     });
 }
 async function chooseOrg(){
-    orgEpoch++;selectionChanged();org=organizations.find(o=>String(o.id)===value("org"))||null;
-    member=null;catalog=null;catalogReady=false;catalogRequest++;syncControls();$("revoke").hidden=true;$("ownerPanel").hidden=!org?.is_owner;$("cardsPanel").hidden=!org?.is_owner;
+    orgEpoch++;catalogReady=false;selectionChanged();org=organizations.find(o=>String(o.id)===value("org"))||null;
+    catalog=null;catalogRequest++;syncControls();$("ownerPanel").hidden=!org?.is_owner;$("cardsPanel").hidden=!org?.is_owner;
     resetPager("calendar");resetPager("cards");for(const id of ["slots","staff","service","calendar","cards"])clear(id);
     if(!org)return;const c=context();$("day").value=isoDay(org.timezone);
     await reloadCatalog();guard(c,"org");if(org.is_owner)await cards();
 }
 async function reloadCatalog(){
-    if(!org)return;const c=context(),requestId=++catalogRequest;catalogReady=false;syncControls();
+    if(!org)return;const c=context(),requestId=++catalogRequest;catalogReady=false;clearStaffAccess();syncControls();
     let data;try{data=await api(path("/catalog"));}catch(e){guard(c,"org");if(requestId!==catalogRequest)throw new StaleContext();throw e;}
     guard(c,"org");if(requestId!==catalogRequest)throw new StaleContext();
     const s=value("staff"),v=value("service");
@@ -190,15 +235,18 @@ async function loadEditor(preserve){
     $("editorStatus").textContent="Версия "+weekly.version+" · график "+hours+" · исключения: "+changes+(unsupported?" · Эту сложную неделю нельзя заменить формой одного интервала.":"")+(preserve?" · Ваши введённые значения сохранены; проверьте перед сохранением.":"");
     editorButtons();note(preserve?"Снимок обновлён, введённые значения сохранены":"График открыт");
 }
-function getEditor(){if(!editor)throw Error("Сначала откройте график");guard(editor.context,"org");if(editor.exceptionsPath!==staffPath("/exceptions/"+value("day")))throw Error("Сначала откройте график выбранного мастера и даты");return editor;}
+function getEditor(){if(!catalogReady||!editor)throw Error("Сначала откройте график");guard(editor.context,"org");if(editor.exceptionsPath!==staffPath("/exceptions/"+value("day")))throw Error("Сначала откройте график выбранного мастера и даты");return editor;}
 async function writeWeekly(){
     const snap=getEditor();if(snap.multiple)throw Error("Сложный график не помещается в форму одного интервала");
     const d=weekday();
-    await api(snap.weeklyPath,"PUT",{version:snap.version,intervals:[...snap.weekly.filter(x=>x.weekday!==d),{weekday:d,start_minute:minutes(value("from")),end_minute:minutes(value("to"))}]});
-    guard(snap.context,"org");if(snap.exceptionsPath!==staffPath("/exceptions/"+value("day")))throw new StaleContext();invalidateEditor();invalidateOffer();note("График сохранён");
+    try{await api(snap.weeklyPath,"PUT",{version:snap.version,intervals:[...snap.weekly.filter(x=>x.weekday!==d),{weekday:d,start_minute:minutes(value("from")),end_minute:minutes(value("to"))}]});}
+    catch(e){guard(snap.context,"org");if(editor!==snap)throw new StaleContext();throw e;}
+    guard(snap.context,"org");if(editor!==snap)throw new StaleContext();invalidateEditor();invalidateOffer();note("График сохранён");
 }
 async function writeExceptions(changes,snap=getEditor()){
-    await api(snap.exceptionsPath,"PUT",{version:snap.version,changes});guard(snap.context,"org");if(snap.exceptionsPath!==staffPath("/exceptions/"+value("day")))throw new StaleContext();invalidateEditor();invalidateOffer();note("Исключения сохранены");
+    try{await api(snap.exceptionsPath,"PUT",{version:snap.version,changes});}
+    catch(e){guard(snap.context,"org");if(editor!==snap)throw new StaleContext();throw e;}
+    guard(snap.context,"org");if(editor!==snap)throw new StaleContext();invalidateEditor();invalidateOffer();note("Исключения сохранены");
 }
 bind("login",async()=>{
     if(pending||mutationInFlight)throw Error("Сначала выясните результат записи");
@@ -217,9 +265,10 @@ $("mineView").addEventListener("change",()=>mine().catch(report));$("calendarVie
 bind("newOrg",async()=>{const c=context();const o=await api("organizations","POST",{name:value("orgName"),timezone:value("tz")});guard(c,"auth");await reloadOrgs(o.id);note("Организация создана");});
 bind("newStaff",async()=>{const c=context();await api(path("/staff"),"POST",{name:value("staffName"),accepted_link:value("staffProof")||null});guard(c,"org");$("staffProof").value="";await reloadCatalog();note("Мастер добавлен");});
 bind("newService",async()=>{const c=context();await api(path("/services"),"POST",{name:value("serviceName"),duration_minutes:Number(value("duration")),price_kopecks:kopecks(value("price"))});guard(c,"org");await reloadCatalog();note("Услуга добавлена");});
-bind("assign",async()=>{const c=context();await api(staffPath("/services"),"PUT",{service_id:selected("service")});guard(c,"org");await reloadCatalog();note("Услуга назначена");});
-bind("grant",async()=>{const c=context();const result=await api(staffPath("/grant-own-schedule"),"POST");guard(c,"selection");member=result.id;$("revoke").hidden=false;note("Мастер получил доступ к своему расписанию");});
-bind("revoke",async()=>{if(!member)throw Error("Нет выбранного назначения");const c=context();await api(path("/members/"+member+"/revoke"),"POST");guard(c,"org");$("revoke").hidden=true;note("Доступ отозван");});
+bind("assign",async()=>{const c=context(),target=staffPath("/services"),body={service_id:selected("service")};try{await api(target,"PUT",body);}catch(e){guard(c,"selection");throw e;}guard(c,"selection");await reloadCatalog();note("Услуга назначена");});
+bind("refreshAccess",refreshStaffAccess);
+bind("grant",()=>changeStaffAccess(false));
+bind("revoke",()=>changeStaffAccess(true));
 bind("loadSchedule",()=>loadEditor(false));bind("refreshSchedule",()=>loadEditor(true));
 bind("saveSchedule",writeWeekly);bind("closeDay",()=>writeExceptions([{kind:"closed"}]));bind("openDay",()=>writeExceptions([]));
 bind("saveException",()=>{const snap=getEditor();if(snap.changes.some(x=>x.kind==="closed"))throw Error("Сначала явно снимите закрытие даты");return writeExceptions([...snap.changes,{kind:value("exceptionKind"),start_minute:minutes(value("exceptionFrom")),end_minute:minutes(value("exceptionTo"))}],snap);});

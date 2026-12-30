@@ -85,7 +85,10 @@ class BookingCoreAPITest(unittest.TestCase):
             code=201,
         )["id"]
         member = self.call(
-            "POST", f"{base}/staff/{staff}/grant-own-schedule", code=201
+            "POST",
+            f"{base}/staff/{staff}/grant-own-schedule",
+            json={"profile_id": self.master},
+            code=201,
         )["id"]
         service = self.call(
             "POST",
@@ -177,7 +180,11 @@ class BookingCoreAPITest(unittest.TestCase):
             [x["kind"] for x in self.call("GET", booking + "/history", "customer")],
             ["created", "rescheduled", "cancelled"],
         )
-        self.call("POST", f"{base}/members/{member}/revoke")
+        self.call(
+            "POST",
+            f"{base}/staff/{staff}/revoke-access",
+            json={"profile_id": self.master, "member_id": member},
+        )
         self.call("GET", base + "/calendar", "master", code=403)
         another = test_engine(self.schema)
         try:

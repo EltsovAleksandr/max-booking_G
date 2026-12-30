@@ -220,7 +220,7 @@ class PaginationPGTest(unittest.TestCase):
                     "next_cursor"
                 ]
                 self.assertIsNotNone(cursor)
-                core.revoke_access(owner, org, member, NOW)
+                core.revoke_access(owner, org, staff, master, member, NOW)
                 self.assertEqual(
                     client.get(
                         "/api/v2/" + base + "/calendar",

@@ -508,21 +508,87 @@ class BookingCore:
                 now,
             )
 
-    def grant_own_schedule(self, actor, org, staff_id, now):
-        """Explicit test-slice grant of own busy intervals only, not a production role editor."""
-        now = instant(now)
-        with self.transaction() as c:
-            self._manage(c, actor, org)
-            s = self._staff(c, org, staff_id)
-            profile = s["profile_id"]
-            require(profile is not None, "profile_required")
-            existing = row(
+    def _staff_membership(self, c, org, staff_id):
+        """One membership per organization/profile; staff link is authoritative."""
+        staff = self._staff(c, org, staff_id, active=False)
+        profile = staff["profile_id"]
+        member = None
+        profile_active = False
+        if profile is not None:
+            profile_active = bool(
+                c.execute(
+                    select(m.profiles.c.is_active).where(m.profiles.c.id == profile)
+                ).scalar_one_or_none()
+            )
+            member = row(
                 c,
-                select(m.employees).where(
+                select(
+                    m.employees.c.id,
+                    m.employees.c.is_active,
+                    m.positions.c.is_active.label("position_active"),
+                    m.positions.c.schedule_scope,
+                )
+                .join(
+                    m.positions,
+                    and_(
+                        m.positions.c.organization_id == m.employees.c.organization_id,
+                        m.positions.c.id == m.employees.c.position_id,
+                    ),
+                )
+                .where(
                     m.employees.c.organization_id == org,
                     m.employees.c.profile_id == profile,
                 ),
             )
+        return staff, profile_active, member
+
+    def staff_access(self, actor, org, staff_id):
+        """Minimal owner-only view; never part of the public catalog."""
+        with self.transaction() as c:
+            self._actor(c, actor)
+            self._org(c, org)
+            require(self._owner(c, actor, org), "forbidden", 403)
+            staff, profile_active, member = self._staff_membership(c, org, staff_id)
+            profile = staff["profile_id"]
+            eligible = staff["is_active"] and profile_active
+            if profile is None:
+                status = "unlinked"
+            elif member is not None and not member["is_active"]:
+                status = "revoked"
+            elif not eligible:
+                status = "unavailable"
+            elif member is None:
+                status = "not_granted"
+            elif member["position_active"] and member["schedule_scope"] != "none":
+                status = "active"
+            else:
+                status = "unavailable"
+            return {
+                "organization_id": org,
+                "staff_id": staff_id,
+                "staff_name": staff["display_name"],
+                "profile_id": profile,
+                "member_id": member["id"] if member is not None else None,
+                "status": status,
+                "can_grant": bool(eligible and member is None),
+                # An inactive position must not resurrect access later. Allow
+                # explicitly revoking its still-active membership as before.
+                "can_revoke": bool(member is not None and member["is_active"]),
+            }
+
+    def grant_own_schedule(
+        self, actor, org, staff_id, now, *, expected_profile_id=None
+    ):
+        """Explicit test-slice grant of own busy intervals only, not a production role editor."""
+        now = instant(now)
+        with self.transaction() as c:
+            self._manage(c, actor, org)
+            s, profile_active, existing = self._staff_membership(c, org, staff_id)
+            profile = s["profile_id"]
+            require(profile is not None, "profile_required")
+            if expected_profile_id is not None:
+                require(profile == expected_profile_id, "stale_staff_access", 409)
+            require(bool(s["is_active"] and profile_active), "stale_staff_access", 409)
             # Do not silently overwrite an existing position or restore retired access.
             require(existing is None, "existing_membership_requires_review", 409)
             position = row(
@@ -534,6 +600,22 @@ class BookingCore:
                     m.positions.c.schedule_scope == "own",
                 ),
             )
+            if position:
+                # The narrow test grant must not inherit additional permissions
+                # from a separately edited position sharing its reserved name.
+                require(
+                    c.execute(
+                        select(m.permissions.c.permission)
+                        .where(
+                            m.permissions.c.organization_id == org,
+                            m.permissions.c.position_id == position["id"],
+                        )
+                        .limit(1)
+                    ).first()
+                    is None,
+                    "existing_membership_requires_review",
+                    409,
+                )
             role = (
                 position["id"]
                 if position
@@ -557,28 +639,53 @@ class BookingCore:
                 updated_at=now,
             )
             self._audit(
-                c, org, actor, "membership.granted", member, {"staff_id": staff_id}, now
+                c,
+                org,
+                actor,
+                "membership.granted",
+                member,
+                {"staff_id": staff_id, "profile_id": profile},
+                now,
             )
             return member
 
-    def revoke_access(self, actor, org, member, now):
+    def revoke_access(self, actor, org, staff_id, profile_id, member_id, now):
+        """Revoke only the exact organization/staff/profile/member tuple.
+
+        The organization's write lock serializes grants, staff edits and
+        revokes. Repeating an already completed revoke creates no audit row.
+        No path restores a retired membership.
+        """
         now = instant(now)
         with self.transaction() as c:
             self._manage(c, actor, org)
-            r = row(
-                c,
-                select(m.employees).where(
-                    m.employees.c.organization_id == org, m.employees.c.id == member
-                ),
+            staff, _, member = self._staff_membership(c, org, staff_id)
+            require(
+                staff["profile_id"] == profile_id
+                and member is not None
+                and member["id"] == member_id,
+                "stale_staff_access",
+                409,
             )
-            require(r is not None, "not_found", 404)
-            if r["is_active"]:
+            if member["is_active"]:
                 c.execute(
                     update(m.employees)
-                    .where(m.employees.c.id == member)
+                    .where(
+                        m.employees.c.organization_id == org,
+                        m.employees.c.profile_id == profile_id,
+                        m.employees.c.id == member_id,
+                    )
                     .values(is_active=False, updated_at=now)
                 )
-                self._audit(c, org, actor, "membership.revoked", member, {}, now)
+                self._audit(
+                    c,
+                    org,
+                    actor,
+                    "membership.revoked",
+                    member_id,
+                    {"staff_id": staff_id, "profile_id": profile_id},
+                    now,
+                )
 
     def _working(self, c, org, staff_id, day, tz):
         regular = rows(
