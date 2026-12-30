@@ -20,7 +20,7 @@ http://:8080 {
 	}
 	@local host staging.example.test localhost 127.0.0.1
 	handle @local {
-		redir https://staging.example.test:18443{uri} 308
+		redir https://staging.example.test:{$STAGING_HTTPS_PORT}{uri} 308
 	}
 	handle {
 		respond 421

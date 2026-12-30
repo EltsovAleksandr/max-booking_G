@@ -57,6 +57,34 @@ def expect(response: httpx.Response, code: int) -> httpx.Response:
     return response
 
 
+def check_compose_config(rendered: dict, https_port: int) -> None:
+    """Check effective Compose config with all optional profiles enabled.
+
+    Never print the rendered config: it contains synthetic runtime credentials.
+    """
+    services = rendered["services"]
+    if set(services) != {"backend", "bot", "proxy", "postgres"}:
+        raise AssertionError("Unexpected staging service set")
+    proxy = services["proxy"]
+    for name in ("backend", "bot", "proxy"):
+        service = services[name]
+        if service.get("cap_drop") != ["ALL"] or "no-new-privileges:true" not in service.get("security_opt", []):
+            raise AssertionError("Staging capability drop or no-new-privileges changed")
+    if proxy.get("cap_add") != ["NET_BIND_SERVICE"]:
+        raise AssertionError("Only the required Caddy capability must be added")
+    for name in ("backend", "bot", "postgres"):
+        if services[name].get("cap_add") or services[name].get("ports"):
+            raise AssertionError("Non-proxy service received extra capability or a published port")
+    if str(proxy.get("environment", {}).get("STAGING_HTTPS_PORT")) != str(https_port):
+        raise AssertionError("Proxy redirect environment differs from selected HTTPS port")
+    ports = proxy.get("ports", [])
+    if len(ports) != 2 or any(p.get("host_ip") != "127.0.0.1" for p in ports):
+        raise AssertionError("Both proxy ports must remain loopback-only")
+    targets = {int(p["target"]): str(p["published"]) for p in ports}
+    if set(targets) != {8080, 8443} or targets[8443] != str(https_port):
+        raise AssertionError("HTTPS redirect port does not match mapping to container 8443")
+
+
 def static_checks(client: httpx.Client) -> None:
     assert "Запись" in expect(client.get("/"), 200).text
     assert expect(client.get("/style.css"), 200).content
@@ -124,7 +152,7 @@ def native(caddy: Path) -> None:
         env = synthetic_env(work / "fixture.sqlite3")
         env.update(XDG_DATA_HOME=str(work / "caddy-data"), XDG_CONFIG_HOME=str(work / "caddy-config"))
         backend_port, proxy_port, tls_port = port(), port(), port()
-        while len({backend_port, proxy_port, tls_port}) != 3:
+        while len({backend_port, proxy_port, tls_port}) != 3 or tls_port == 18443:
             backend_port, proxy_port, tls_port = port(), port(), port()
         base_url = f"http://127.0.0.1:{proxy_port}"
         native_url = f"http://127.0.0.1:{backend_port}"
@@ -182,8 +210,9 @@ def native(caddy: Path) -> None:
                 tls_cfg.write_text((ROOT / "docker/staging/Caddyfile.tls").read_text()
                     .replace("http://:8080 {", f"http://:{proxy_port} {{\n    bind 127.0.0.1")
                     .replace("https://staging.example.test:8443 {", f"https://localhost:{tls_port} {{\n    bind 127.0.0.1")
-                    .replace("https://staging.example.test:18443", f"https://localhost:{tls_port}")
+                    .replace("https://staging.example.test:{$STAGING_HTTPS_PORT}", "https://localhost:{$STAGING_HTTPS_PORT}")
                     .replace("backend:8000", f"127.0.0.1:{backend_port}"))
+                env["STAGING_HTTPS_PORT"] = str(tls_port)
                 proxy = subprocess.Popen([str(caddy), "run", "--config", str(tls_cfg), "--adapter", "caddyfile"],
                                          env=env, stdout=proxy_log, stderr=subprocess.STDOUT)
                 wait_http(base_url + "/_proxy_health")
@@ -219,7 +248,7 @@ def compose() -> None:
         project = "timepolis-smoke-" + uuid.uuid4().hex[:12]
         env = synthetic_env(work / "unused.sqlite3")
         http_port, https_port = port(), port()
-        while http_port == https_port:
+        while http_port == https_port or https_port == 18443:
             https_port = port()
         env.update(STAGING_IMAGE_REF=project, STAGING_HTTP_PORT=str(http_port), STAGING_HTTPS_PORT=str(https_port),
                    STAGING_PROXY_FILE="Caddyfile")
@@ -243,6 +272,9 @@ def compose() -> None:
         print(f"Compose project={project}; volumes retained after stop", flush=True)
         try:
             run("config", "--quiet")
+            check_compose_config(json.loads(run("--profile", "polling", "--profile", "pg-prep",
+                                                "config", "--format", "json", capture=True)), https_port)
+            print("Compose effective security/port configuration OK (profiles included)", flush=True)
             start = time.monotonic()
             run("up", "-d", "--build", "--wait", "--wait-timeout", "120")
             print(f"Compose build/start seconds={time.monotonic()-start:.2f}", flush=True)
@@ -277,6 +309,22 @@ def compose() -> None:
             with httpx.Client(base_url=url, trust_env=False) as client:
                 check_persisted(client, customer, id_)
             print("Compose image switch + rollback to previous tag, booking retained OK", flush=True)
+            # Exercise the actual TLS file in Docker at a randomly selected, non-default
+            # published port. Trust only the synthetic CA for this single curl process.
+            env["STAGING_PROXY_FILE"] = "Caddyfile.tls"
+            run("up", "-d", "--no-build", "--wait", "--wait-timeout", "120", "backend", "proxy")
+            with httpx.Client(base_url=url, trust_env=False, follow_redirects=False) as client:
+                redirect = expect(client.get("/health?probe=1"), 308)
+                assert redirect.headers["location"] == f"https://staging.example.test:{https_port}/health?probe=1"
+                expect(client.get("/health", headers={"Host": "untrusted.example.test"}), 421)
+            ca = work / "root.crt"
+            ca.write_text(run("exec", "-T", "proxy", "cat", "/data/caddy/pki/authorities/local/root.crt", capture=True))
+            tls_result = subprocess.run(["curl", "--noproxy", "*", "--fail", "--silent", "--show-error", "--max-time", "10",
+                                         "--cacert", str(ca), "--resolve", f"staging.example.test:{https_port}:127.0.0.1",
+                                         f"https://staging.example.test:{https_port}/health?probe=1"],
+                                        env=env, check=True, capture_output=True, text=True, timeout=15)
+            assert json.loads(tls_result.stdout)["status"] == "ok"
+            print(f"Compose HTTPS redirect 308 and verified TLS 200 on custom port {https_port} OK", flush=True)
             # Only synthetic test containers are inspected, no environment values printed.
             ids = run("ps", "-q", capture=True).split()
             subprocess.run(["docker", "stats", "--no-stream", "--format", "{{.Name}} {{.CPUPerc}} {{.MemUsage}}", *ids],

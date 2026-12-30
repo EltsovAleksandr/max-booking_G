@@ -238,5 +238,48 @@ class ReleasePolicyTest(unittest.TestCase):
                 dc.assert_not_called()
 
 
+class ComposeConfigRegressionTest(unittest.TestCase):
+    def test_proxy_capability_and_dynamic_port_source(self):
+        # No Docker CLI or extra YAML dependency required for this source guard.
+        # The real Compose smoke also checks the resolved JSON with every profile.
+        import re
+        root = Path(__file__).resolve().parent
+        source = (root / "docker-compose.staging.yml").read_text()
+        self.assertEqual(re.findall(r"(?m)^\s*cap_add:.*$", source), ["    cap_add: [NET_BIND_SERVICE]"])
+        proxy = source.split("\n  proxy:\n", 1)[1].split("\n  postgres:\n", 1)[0]
+        self.assertIn("cap_drop: [ALL]", proxy)
+        self.assertIn("cap_add: [NET_BIND_SERVICE]", proxy)
+        self.assertIn("STAGING_HTTPS_PORT: ${STAGING_HTTPS_PORT:-18443}", proxy)
+        self.assertIn('127.0.0.1:${STAGING_HTTPS_PORT:-18443}:8443', proxy)
+        tls = (root / "docker/staging/Caddyfile.tls").read_text()
+        self.assertIn("redir https://staging.example.test:{$STAGING_HTTPS_PORT}{uri} 308", tls)
+        self.assertNotIn("staging.example.test:18443", tls)
+        self.assertIn("https://staging.example.test:8443", tls)
+
+    def test_resolved_configuration_rejects_security_and_port_regressions(self):
+        from copy import deepcopy
+        from scripts.staging_smoke import check_compose_config
+        security = {"cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"]}
+        effective = {"services": {"backend": deepcopy(security), "bot": deepcopy(security), "postgres": {},
+                     "proxy": {**deepcopy(security), "cap_add": ["NET_BIND_SERVICE"],
+                               "environment": {"STAGING_HTTPS_PORT": "25443"},
+                               "ports": [{"host_ip": "127.0.0.1", "target": 8080, "published": "25080"},
+                                         {"host_ip": "127.0.0.1", "target": 8443, "published": "25443"}]}}}
+        check_compose_config(effective, 25443)
+        for name, changes in (("proxy", {"cap_add": []}), ("proxy", {"cap_drop": []}),
+                              ("proxy", {"cap_add": ["NET_BIND_SERVICE", "SYS_ADMIN"]}),
+                              ("backend", {"cap_add": ["NET_BIND_SERVICE"]}),
+                              ("bot", {"cap_add": ["NET_BIND_SERVICE"]}),
+                              ("postgres", {"cap_add": ["NET_BIND_SERVICE"]}),
+                              ("proxy", {"environment": {"STAGING_HTTPS_PORT": "18443"}}),
+                              ("proxy", {"security_opt": []}),
+                              ("proxy", {"ports": [{"host_ip": "0.0.0.0", "target": 8443, "published": "25443"}]})):
+            with self.subTest(service=name, fields=list(changes)):
+                broken = deepcopy(effective)
+                broken["services"][name].update(changes)
+                with self.assertRaises(AssertionError):
+                    check_compose_config(broken, 25443)
+
+
 if __name__ == "__main__":
     unittest.main()
