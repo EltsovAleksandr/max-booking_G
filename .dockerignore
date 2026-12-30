@@ -1,0 +1,23 @@
+# Whitelist runtime inputs; no git history, local envs, databases, tests, archives.
+**
+!Dockerfile
+!docker/
+!docker/staging/
+!docker/staging/requirements.lock
+!backend/
+!backend/__init__.py
+!backend/auth.py
+!backend/database.py
+!backend/main.py
+!backend/models.py
+!backend/schema.py
+!backend/staging.py
+!backend/schema.sql
+!bot/
+!bot/*.py
+!miniapp/
+!miniapp/*.html
+!miniapp/*.css
+!miniapp/*.js
+!scripts/
+!scripts/staging_sqlite.py

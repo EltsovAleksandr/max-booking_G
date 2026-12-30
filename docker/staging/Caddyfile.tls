@@ -1,0 +1,51 @@
+# Private example only; no ACME issuance or public DNS. Host OS still loopback-only.
+{
+	admin off
+	skip_install_trust
+	auto_https disable_redirects
+	log {
+		output discard
+	}
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 30s
+			idle 60s
+		}
+	}
+}
+http://:8080 {
+	handle /_proxy_health {
+		respond "ok" 200
+	}
+	@local host staging.example.test localhost 127.0.0.1
+	handle @local {
+		redir https://staging.example.test:{$STAGING_HTTPS_PORT}{uri} 308
+	}
+	handle {
+		respond 421
+	}
+}
+https://staging.example.test:8443 {
+	tls internal
+	header {
+		Cache-Control "no-store"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+	}
+	@internal path /desktop /desktop/* /docs /docs/* /redoc /openapi.json /live /ready
+	respond @internal 404
+	request_body {
+		max_size 1MB
+	}
+	reverse_proxy backend:8000 {
+		header_up -Forwarded
+		header_up -X-Forwarded-For
+		header_up -X-Forwarded-Host
+		header_up -X-Forwarded-Proto
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 30s
+		}
+	}
+}

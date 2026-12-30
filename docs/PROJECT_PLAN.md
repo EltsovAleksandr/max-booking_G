@@ -811,3 +811,21 @@
 3. указать, что является фактическим состоянием;
 4. решить: исправляем код или меняем план;
 5. зафиксировать итог отдельным коммитом.
+
+## 12. Продолжение журнала изменений · 30 декабря 2026 года
+
+### CHANGE-052 — 30.12.2026 · этап 2.11, инфраструктура закрытого staging
+
+**Основание:** отдельная ветка `feature/2.11-staging-infrastructure` от проверенного main `c509ecd1078b2dc62cff68603b29075129382d2f`; PR #7 объединён после CHANGE-051. Владелец подтвердил импорт ICS на MacBook, верное событие, оба напоминания и появление на iPhone. В ходе работы main получил `483ef01376eed7c19da4e2cbe51419334d88afa9`: владелец подтвердил срабатывание отдельного `short_reminder.ics` на MacBook и iPhone в 12:13 МСК. Срабатывание обоих стандартных напоминаний, прямой импорт iPhone, перенос/отмена и автоматическая подписка CRM пока не испытаны. Это только документация мобильного этапа, рабочий код базы для staging неизменен. Этапы 2.10.6–2.10.8 остаются в плане.
+
+**Результат кандидата:** [аудит](DEPLOYMENT_READINESS.md), [staging](STAGING_DEPLOYMENT.md), [backup/restore](BACKUP_RESTORE.md), [обновление и откат](DEPLOYMENT_ROLLBACK.md). Изолированная Docker/Compose конфигурация SQLite MVP, Caddy, loopback/SSH, HTTPS internal CA (без публичного адреса), явный polling opt-in, PG17.12 подготовительный профиль, строгие настройки, readiness, безопасные логи, онлайн backup, отдельный restore и контролируемая смена образа. Рабочие API/SQLite/PG/Alembic и календарные эксперименты не изменены. CI только проект.
+
+**Проверки:** исходные 616 успешно + 4 PG live skipped. Кандидат 526 календарных +105 основных (15 новых) =631 успешно, 4 PG live skipped; реальные native HTTP/TLS Caddy + Uvicorn, синтетическая запись, restart, backup/restore, privacy canaries; Compose config exit 0, два Caddy validate exit 0, OCI multiarch manifests и хешированные wheels для amd64/arm64. При первой проверке Docker Desktop на Mac не запустился; тогда контейнерные испытания были заблокированы. Не объявлять развёртывание готовым.
+
+**Дополнительная опубликованная проверка:** Mac и облачный Linux x86_64: по 631 успешному тесту, 4 PG live skipped, реальный native Caddy/FastAPI HTTP/HTTPS, backup/restore/restart; Linux runtime lock установлен с проверкой SHA-256. В облаке Docker CLI/daemon/socket отсутствуют. Подробнее в STAGING_DEPLOYMENT.md.
+
+**Повторная Docker-проверка 30.12.2026:** Desktop запущен, ARM64 образ собран; исходный Caddy упал с `Operation not permitted` из-за file capability. Согласовано с Codex и владельцем: добавить только NET_BIND_SERVICE в proxy, сохранить cap_drop ALL/no-new-privileges, остальным права не расширять. Исправить TLS redirect через STAGING_HTTPS_PORT (внутренний 8443 неизменен); две новые регрессии конфигурации. Итоговый Docker smoke exit 0 (HTTPS порт 55537, редирект 308/валидный TLS 200), отдельный default 18443 и изолированный PG17.12 startup exit 0; actual CapAdd только у proxy. 526 календарных +107 основных =633 успешно, 4 PG live skipped. Подробности и фактические показатели в STAGING_DEPLOYMENT.md.
+
+**Статус:** кандидат на независимый аудит; сверить итоговый опубликованный Docker smoke, конфигурацию и ресурсы, затем согласовать закрытый запуск; не merge и не production без приёмки. Не покупаем VPS и не публикуем приложение.
+
+**Исправление по повторному аудиту Codex:** общий guard `scripts/staging_docker.py` учитывает DOCKER_CONTEXT > DOCKER_HOST (default host-based), проверяет только локальные метаданные и pinned info, затем фиксирует endpoint и окружение всех Docker команд. 9 новых регрессий, 642 теста успешно и 4 PG Live skipped; настоящий CLI отказал при синтетическом конфликте до подключения, полный Compose smoke exit 0. Изолированный реальный release initial deploy, update, backup/restore, rollback, проверки неверного SHA и обязательного подтверждения совместимости пройдены, запись и сеанс сохранены; volumes оставлены. [Отчёт](STAGING_DEPLOYMENT.md). PR №8 передать на повторный независимый аудит. Main не изменён.
