@@ -1,0 +1,3 @@
+# Local pilot only, not production backend requirements.
+pyotp==2.9.0
+cryptography>=44,<50
