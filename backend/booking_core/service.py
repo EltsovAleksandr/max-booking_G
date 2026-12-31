@@ -1202,7 +1202,7 @@ class BookingCore:
         self._audit(
             c, org, actor, "booking." + kind, b["id"], {"version": b["version"]}, now
         )
-        if notify:
+        if notify and b["client_profile_id"] is not None:
             c.execute(
                 insert(m.outbox).values(
                     organization_id=org,
@@ -1225,7 +1225,7 @@ class BookingCore:
             )
             .values(superseded=True)
         )
-        if b["status"] == "confirmed":
+        if b["status"] == "confirmed" and b["client_profile_id"] is not None:
             settings = row(
                 c,
                 select(m.notification_settings).where(
