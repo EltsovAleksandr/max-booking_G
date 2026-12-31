@@ -24,6 +24,9 @@ function editorButtons(){for(const id of ["saveSchedule","closeDay","openDay","s
 function syncControls(){
     const ready=!!org&&catalogReady&&!!value("staff")&&!!value("day");
     for(const id of ["loadSchedule","refreshSchedule"])$(id).disabled=busyButtons.has(id)||!ready;
+    for(const button of $("mine").querySelectorAll("[data-needs-catalog]")){
+        button.disabled=!catalogReady||button.hasAttribute("aria-busy");
+    }
     $("availability").disabled=busyButtons.has("availability")||!ready||!value("service");
     $("book").disabled=busyButtons.has("book")||!offer||!value("slots")||!!pending||mutationInFlight;
     $("assign").disabled=busyButtons.has("assign")||!org?.is_owner||!catalogReady||!value("staff")||!value("service");
@@ -90,7 +93,25 @@ async function api(url,method="GET",body){
 }
 function bind(id,fn){$(id).addEventListener("click",async()=>{if(busyButtons.has(id))return;const btn=$(id);busyButtons.add(id);btn.disabled=true;try{await fn();}catch(e){report(e);}finally{busyButtons.delete(id);btn.disabled=false;syncControls();}});}
 function row(container,primary,detail,status){const r=document.createElement("div");r.className="row";const text=document.createElement("div");const title=document.createElement("strong");title.textContent=primary;const small=document.createElement("small");small.textContent=detail;text.append(title,small);r.append(text);if(status){const st=document.createElement("span");st.className="state "+(status==="cancelled"?"cancelled":"");st.textContent=status==="cancelled"?"Отменена":status==="confirmed"?"Подтверждена":status;r.append(st);}container.append(r);return r;}
-function action(parent,label,fn,style="secondary"){const b=document.createElement("button");b.className=style;b.textContent=label;b.addEventListener("click",async()=>{b.disabled=true;try{await fn();}catch(e){report(e);}finally{b.disabled=false;}});parent.append(b);}
+function action(parent,label,fn,style="secondary",needsCatalog=false){
+    const button=document.createElement("button");
+    button.className=style;
+    button.textContent=label;
+    if(needsCatalog){
+        button.dataset.needsCatalog="";
+        button.disabled=!catalogReady;
+    }
+    button.addEventListener("click",async()=>{
+        button.setAttribute("aria-busy","true");
+        button.disabled=true;
+        try{await fn();}catch(e){report(e);}
+        finally{
+            button.removeAttribute("aria-busy");
+            button.disabled=needsCatalog&&!catalogReady;
+        }
+    });
+    parent.append(button);
+}
 function resetPager(k){const p=pagers[k];p.serial++;p.cursor=null;p.stack=[];p.next=null;$(k+"Prev").hidden=true;$(k+"Next").hidden=true;$(k+"PageInfo").textContent="";}
 function pageInfo(k,count){const p=pagers[k];$(k+"Prev").hidden=p.stack.length===0;$(k+"Next").hidden=p.next===null;$(k+"PageInfo").textContent="Страница "+(p.stack.length+1)+" · "+count+" строк";}
 function pageUrl(url,cursor){const q=new URLSearchParams({limit:"50"});if(cursor)q.set("cursor",cursor);return url+(url.includes("?")?"&":"?")+q;}
@@ -172,7 +193,7 @@ async function mine(direction=null){
             const principalEpoch=authEpoch;
             const ownAction=()=>{if(principalEpoch!==authEpoch)throw new StaleContext();};
             if(view==="upcoming"&&b.status==="confirmed"){
-                action(actions,"Подобрать время переноса",async()=>{ownAction();await availableForMove(b);});
+                action(actions,"Подобрать время переноса",async()=>{ownAction();await availableForMove(b);},"secondary",true);
                 action(actions,"Перенести",async()=>{ownAction();if(org?.id!==b.organization_id||!moveOffer||moveOffer.booking_id!==b.id||moveOffer.version!==b.version||!value("slots"))throw Error("Сначала подберите время переноса для этой записи");await bookingMutation("organizations/"+b.organization_id+"/bookings/"+b.id+"/reschedule",{version:b.version,starts_at:value("slots")},"Запись перенесена");});
                 action(actions,"Отменить",async()=>{ownAction();await bookingMutation("organizations/"+b.organization_id+"/bookings/"+b.id+"/cancel",{version:b.version},"Запись отменена");},"danger");
             }

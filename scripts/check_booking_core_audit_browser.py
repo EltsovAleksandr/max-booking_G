@@ -242,9 +242,32 @@ def audit_business(browser, output):
                     },
                 )
                 first_row = q.locator("#mine .row").first
-                first_row.get_by_role(
+                pick = first_row.get_by_role(
                     "button", name="Подобрать время переноса", exact=True
-                ).click()
+                )
+                # Re-selecting even the same organization reloads its catalog.
+                # Hold the response to exercise the exact interval when the
+                # booking is already visible but move options aren't ready.
+                held_catalog = []
+                catalog_url = f"**/api/v2/organizations/{a}/catalog"
+
+                def hold_catalog(route):
+                    held_catalog.append(route)
+
+                q.route(catalog_url, hold_catalog)
+                q.locator("#org").select_option(str(a))
+                await_held(q, held_catalog)
+                try:
+                    expect(pick).to_be_disabled()
+                    expect(
+                        first_row.get_by_role("button", name="История")
+                    ).to_be_enabled()
+                finally:
+                    held_catalog.pop().continue_()
+                    q.unroute(catalog_url, hold_catalog)
+                expect(pick).to_be_enabled()
+                q.locator("#day").fill(DAY)
+                pick.click()
                 expect(q.locator("#offerDetails")).to_contain_text("90 мин")
                 expect(q.locator("#offerDetails")).to_contain_text("3 100 ₽")
                 expect(q.locator("#book")).to_be_disabled()
