@@ -54,6 +54,15 @@ class Storage(unittest.TestCase):
                 (auth, f"CREATE TABLE {s}.forbidden(id int)"),
                 (auth, f"UPDATE {s}.bookings SET status=status WHERE false"),
                 (auth, f"DELETE FROM {s}.account_audit WHERE false"),
+                (auth, f"SELECT display_name FROM {s}.user_profiles"),
+                (auth, f"SELECT external_user_id FROM {s}.channel_links"),
+                (auth, f"SELECT name FROM {s}.organizations"),
+                (auth, f"UPDATE {s}.security_factors SET revoked_at=now() WHERE false"),
+                (auth, f"UPDATE {s}.profile_sessions SET expires_at=now() WHERE false"),
+                (
+                    auth,
+                    f"UPDATE {s}.account_factor_material SET encrypted_secret=decode('00','hex') WHERE false",
+                ),
             ]:
                 with self.assertRaises(DBAPIError) as err:
                     with eng.begin() as c:

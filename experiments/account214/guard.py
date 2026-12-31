@@ -15,7 +15,7 @@ from experiments.postgres213.guard import (
 )
 
 AUTH = "tp214_auth"
-HEAD = "p214_01"
+HEAD = "p214_02"
 
 
 def auth_target(env=None):
@@ -60,6 +60,9 @@ def auth_engine(env=None):
                     raise GuardError(
                         "Account lab is sealed; reconcile revocations before access"
                     )
+                cur.execute(f'SELECT version_num FROM "{t.schema}".alembic_version_213')
+                if cur.fetchall() != [(HEAD,)]:
+                    raise GuardError("Wrong account revision")
             conn.rollback()
         except BaseException:
             conn.close()
