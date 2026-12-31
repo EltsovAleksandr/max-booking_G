@@ -5,6 +5,9 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
+
+from psycopg import sql
+from psycopg.errors import LockNotAvailable
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import URL, Engine
 from sqlalchemy.pool import NullPool
@@ -83,7 +86,7 @@ def verify_cursor(cur, t: Target, *, require_disposable=False):
     if record is None or not record[1] or record[2] != t.instance:
         raise GuardError("Unregistered run, wrong schema ownership or wrong instance")
     if require_disposable and not record[0]:
-        raise GuardError("Downgrade restricted to explicitly disposable run")
+        raise GuardError("Operation requires a registered disposable run")
     cur.execute("""
         SELECT rolsuper,rolcreatedb,rolcreaterole,rolreplication,rolbypassrls,
             has_database_privilege(current_user,current_database(),'CREATE'),
@@ -108,6 +111,65 @@ def verify_cursor(cur, t: Target, *, require_disposable=False):
     if t.role == MIGRATOR and not create:
         raise GuardError("Migrator does not own the registered schema")
     return record[0]
+
+
+def require_empty(cur, t: Target):
+    """Check all ordinary data tables, even those outside the core model.
+
+    Called by the migrator inside its transaction, after verify_cursor.
+    Keep locks until commit. Never inspect a foreign relation or its children.
+    """
+    cur.execute(
+        """
+        SELECT c.relname, c.relkind
+          FROM pg_catalog.pg_class c
+          JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+         WHERE n.nspname=%s AND c.relkind IN ('r','p','f','m')
+         ORDER BY c.relname
+        """,
+        (t.schema,),
+    )
+    for name, kind in cur.fetchall():
+        if kind != "r":
+            raise GuardError("Unexpected relation in experimental schema")
+        if name == "alembic_version_213":
+            continue
+        table = sql.Identifier(t.schema, name)
+        try:
+            cur.execute(
+                sql.SQL("LOCK TABLE ONLY {} IN SHARE ROW EXCLUSIVE MODE NOWAIT").format(
+                    table
+                )
+            )
+        except LockNotAvailable as exc:
+            raise GuardError("Experimental schema is busy") from exc
+        cur.execute(
+            sql.SQL("SELECT EXISTS (SELECT FROM ONLY {} LIMIT 1)").format(table)
+        )
+        if cur.fetchone()[0]:
+            raise GuardError("Experimental schema contains data")
+
+
+def check_fixture_start():
+    """Only for the first setup of a test group. Reconnects may have data."""
+    t, _ = target(MIGRATOR)
+    migrator = engine(MIGRATOR, disposable=True)
+    try:
+        with (
+            migrator.begin() as conn,
+            conn.connection.driver_connection.cursor() as cur,
+        ):
+            require_empty(cur, t)
+            cur.execute(
+                sql.SQL("SELECT version_num FROM {}").format(
+                    sql.Identifier(t.schema, "alembic_version_213")
+                )
+            )
+            if cur.fetchall() != [("p213_07",)]:
+                raise GuardError("Expected migrated head")
+    finally:
+        migrator.dispose()
+    return t
 
 
 def engine(role: str, env=None, *, disposable=False) -> Engine:
