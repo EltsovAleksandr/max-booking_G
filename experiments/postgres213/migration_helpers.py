@@ -1,13 +1,16 @@
 """Frozen-DDL executor; only schema placeholder interpolation, no app models."""
 
 import os
+
 from alembic import op
+
 from experiments.postgres213.guard import (
+    APP,
+    MIGRATOR,
+    GuardError,
+    require_empty,
     target,
     verify_cursor,
-    MIGRATOR,
-    APP,
-    GuardError,
 )
 
 
@@ -40,3 +43,4 @@ def allow_downgrade():
     conn = op.get_bind().connection.driver_connection
     with conn.cursor() as cur:
         verify_cursor(cur, t, require_disposable=True)
+        require_empty(cur, t)

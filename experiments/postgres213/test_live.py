@@ -23,6 +23,7 @@ from experiments.postgres213.guard import (
     engine,
     target,
     verify_cursor,
+    check_fixture_start,
     GuardError,
     APP,
     MIGRATOR,
@@ -85,18 +86,11 @@ class GuardConfigTests(unittest.TestCase):
 class MigratedVariantTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.t, _ = target(MIGRATOR)
+        cls.t = check_fixture_start()
         cls.mig = engine(MIGRATOR, disposable=True)
         cls.app = engine(APP, disposable=True)
         cls.core = VariantCore(cls.app)
         cls.s = f'"{cls.t.schema}"'
-        with cls.mig.connect() as c:
-            assert (
-                c.exec_driver_sql(
-                    f"select version_num from {cls.s}.alembic_version_213"
-                ).scalar_one()
-                == "p213_07"
-            )
 
     @classmethod
     def tearDownClass(cls):

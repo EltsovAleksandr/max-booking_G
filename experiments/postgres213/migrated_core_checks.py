@@ -5,41 +5,28 @@ decisions or assertions. Tests whose old direct DDL/zero-owner behavior is
 incompatible are intentionally run separately on the unchanged demo schema.
 """
 
-import os
 import argparse
+import os
 import unittest
 from unittest.mock import patch
+
 import test_booking_core as core_tests
-import test_booking_core_api as api_tests
 import test_booking_core_access as access_tests
+import test_booking_core_api as api_tests
 from backend.booking_core.service import BookingCore
-from experiments.postgres213.guard import engine, target, APP, MIGRATOR
+from experiments.postgres213.guard import APP, check_fixture_start, engine, target
 
 
 def existing_schema():
-    t, _ = target(MIGRATOR)
-    # Verify an existing head with the guarded migration role; the application
-    # itself has neither access to the version table nor DDL privileges.
-    e = engine(MIGRATOR)
-    try:
-        with e.connect() as c:
-            if (
-                c.exec_driver_sql(
-                    f'SELECT version_num FROM "{t.schema}".alembic_version_213'
-                ).scalar_one()
-                != "p213_07"
-            ):
-                raise ValueError("Expected migrated head")
-    finally:
-        e.dispose()
-    return engine(APP), t.schema
+    t = check_fixture_start()
+    return engine(APP, disposable=True), t.schema
 
 
 def reconnect(schema):
     t, _ = target(APP)
     if schema != t.schema:
         raise ValueError("Wrong migrated namespace")
-    return engine(APP)
+    return engine(APP, disposable=True)
 
 
 class MigratedCoreTest(core_tests.PostgreSQLCoreTest):
